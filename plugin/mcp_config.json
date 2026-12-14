@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "antigravity-custom-models": {
+      "args": [
+        "mcp"
+      ],
+      "command": "agy-custom-models"
+    }
+  }
+}

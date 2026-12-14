@@ -1,0 +1,26 @@
+{
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "args": [
+    "main.mjs"
+  ],
+  "command": "node",
+  "description": "Configure OpenAI/Anthropic-compatible models and force all subagents to a custom model.",
+  "display_name": "Custom Models",
+  "env": {
+    "AGYCM_URL": "http://127.0.0.1:24190"
+  },
+  "has_web_ui": true,
+  "restart_policy": "always",
+  "ui_config": {
+    "display_name": "Custom Models",
+    "views": [
+      {
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "path": "/",
+        "title": "Custom Models"
+      }
+    ]
+  }
+}

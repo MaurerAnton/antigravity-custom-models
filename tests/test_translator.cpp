@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Anton Maurer
+#include "agycm/translator.hpp"
+#include "test_framework.hpp"
+
+using namespace agycm;
+
+namespace {
+
+JsonValue sample_gemini_req() {
+    return JsonValue::object({
+        {"systemInstruction", JsonValue::object({
+            {"parts", JsonValue::array({JsonValue::object({{"text", "You are a helpful coding agent."}})})},
+        })},
+        {"tools", JsonValue::array({
+            JsonValue::object({
+                {"functionDeclarations", JsonValue::array({
+                    JsonValue::object({
+                        {"name", "read_file"},
+                        {"description", "Read file content"},
+                        {"parameters", JsonValue::object({
+                            {"type", "OBJECT"},
+                            {"properties", JsonValue::object({
+                                {"path", JsonValue::object({{"type", "STRING"}, {"minLength", "1"}})},
+                            })},
+                        })},
+                    }),
+                })},
+            }),
+        })},
+        {"contents", JsonValue::array({
+            JsonValue::object({
+                {"role", "user"},
+                {"parts", JsonValue::array({JsonValue::object({{"text", "Read main.cpp"}})})},
+            }),
+            JsonValue::object({
+                {"role", "model"},
+                {"parts", JsonValue::array({
+                    JsonValue::object({{"text", "Thinking about reading..."}, {"thought", true}}),
+                    JsonValue::object({{"functionCall", JsonValue::object({{"id", "c1"}, {"name", "read_file"}, {"args", JsonValue::object({{"path", "main.cpp"}})}})}}),
+                })},
+            }),
+            JsonValue::object({
+                {"role", "model"},  // Antigravity sometimes tags functionResponse with model role
+                {"parts", JsonValue::array({
+                    JsonValue::object({{"functionResponse", JsonValue::object({{"id", "c1"}, {"name", "read_file"}, {"response", JsonValue::object({{"output", "int main(){}"}})}})}}),
+                })},
+            }),
+        })},
+    });
+}
+
+}  // namespace
+
+AGYCM_TEST(openai_chat_request_and_stream_translation) {
+    TranslateOptions opts;
+    opts.provider.api = ApiDialect::OpenAIChat;
+    opts.provider.base_url = "https://api.openai.com/v1";
+    opts.model.id = "gpt-5";
+    opts.model.reasoning = true;
+    opts.stream = true;
+
+    auto oai = gemini_to_openai_chat(sample_gemini_req(), opts);
+    REQUIRE(oai.has_value());
+    REQUIRE_EQ((*oai)["model"].as_string(), "gpt-5");
+    REQUIRE_EQ((*oai)["tools"].as_array()[0]["function"]["parameters"]["type"].as_string(), "object");
+    REQUIRE_EQ((*oai)["tools"].as_array()[0]["function"]["parameters"]["properties"]["path"]["minLength"].as_int(), 1);
+
+    // Verify functionResponse became role="tool"
+    bool saw_tool_msg = false;
+    for (const auto& m : (*oai)["messages"].as_array()) {
+        if (m["role"].as_string() == "tool") {
+            REQUIRE_EQ(m["tool_call_id"].as_string(), "c1");
+            REQUIRE_EQ(m["content"].as_string(), "int main(){}");
+            saw_tool_msg = true;
+        }
+    }
+    REQUIRE(saw_tool_msg);
+
+    // Stream translation: reasoning + text + tool call + usage
+    OpenAIChatStreamTranslator tr("openai/gpt-5");
+    std::vector<JsonValue> chunks;
+    auto emit = [&](const JsonValue& c) { chunks.push_back(c); };
+
+    REQUIRE(tr.on_sse_event({"", R"({"id":"chat1","choices":[{"delta":{"reasoning_content":"plan"}}]})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"", R"({"id":"chat1","choices":[{"delta":{"content":"Done."}}]})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"", R"({"id":"chat1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"", R"({"id":"chat1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.cpp\"}"}}]},"finish_reason":"tool_calls"}]})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"", R"({"id":"chat1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20}})" }, emit).has_value());
+    REQUIRE(tr.on_sse_event({"", "[DONE]"}, emit).has_value());
+
+    REQUIRE(chunks.size() >= 4u);
+    REQUIRE_EQ(chunks[0]["candidates"].as_array()[0]["content"]["parts"].as_array()[0]["thought"].as_bool(), true);
+    REQUIRE_EQ(chunks[1]["candidates"].as_array()[0]["content"]["parts"].as_array()[0]["text"].as_string(), "Done.");
+    const auto& tc_part = chunks[2]["candidates"].as_array()[0]["content"]["parts"].as_array()[0];
+    REQUIRE_EQ(tc_part["thoughtSignature"].as_string(), std::string(kPlaceholderThoughtSignature));
+    REQUIRE_EQ(tc_part["functionCall"]["name"].as_string(), "read_file");
+    REQUIRE_EQ(tc_part["functionCall"]["args"]["path"].as_string(), "a.cpp");
+    REQUIRE_EQ(tr.usage().input_tokens, 100);
+    REQUIRE_EQ(tr.usage().output_tokens, 20);
+}
+
+AGYCM_TEST(anthropic_messages_request_cache_replay_and_stream) {
+    ReplayCache cache;
+    cache.store_thinking("Thinking about reading...", "sig_authentic_123");
+
+    TranslateOptions opts;
+    opts.provider.api = ApiDialect::AnthropicMessages;
+    opts.provider.base_url = "https://api.anthropic.com/v1";
+    opts.model.id = "claude-sonnet-4-5";
+    opts.model.reasoning = true;
+    opts.prompt_cache = true;
+    opts.replay_cache = &cache;
+
+    auto anth = gemini_to_anthropic(sample_gemini_req(), opts);
+    REQUIRE(anth.has_value());
+    REQUIRE_EQ((*anth)["model"].as_string(), "claude-sonnet-4-5");
+    // System & last tool carry ephemeral prompt cache control
+    REQUIRE_EQ((*anth)["system"].as_array().back()["cache_control"]["type"].as_string(), "ephemeral");
+    REQUIRE_EQ((*anth)["tools"].as_array().back()["cache_control"]["type"].as_string(), "ephemeral");
+    // Assistant turn replayed cached signature and functionResponse became user tool_result
+    const auto& msgs = (*anth)["messages"].as_array();
+    REQUIRE_EQ(msgs.size(), 3u);
+    REQUIRE_EQ(msgs[1]["role"].as_string(), "assistant");
+    REQUIRE_EQ(msgs[1]["content"].as_array()[0]["type"].as_string(), "thinking");
+    REQUIRE_EQ(msgs[1]["content"].as_array()[0]["signature"].as_string(), "sig_authentic_123");
+    REQUIRE_EQ(msgs[2]["role"].as_string(), "user");
+    REQUIRE_EQ(msgs[2]["content"].as_array()[0]["type"].as_string(), "tool_result");
+
+    // Stream translation stores thinking signature into ReplayCache
+    ReplayCache cache2;
+    AnthropicStreamTranslator tr("anthropic/claude-sonnet-4-5", &cache2);
+    std::vector<JsonValue> chunks;
+    auto emit = [&](const JsonValue& c) { chunks.push_back(c); };
+
+    REQUIRE(tr.on_sse_event({"message_start", R"({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":55,"cache_read_input_tokens":40}}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"content_block_start", R"({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"content_block_delta", R"({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"deep thought"}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"content_block_delta", R"({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_xyz"}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"content_block_stop", R"({"type":"content_block_stop","index":0})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"content_block_start", R"({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"content_block_delta", R"({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Answer"}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"message_delta", R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"message_stop", R"({"type":"message_stop"})"}, emit).has_value());
+
+    REQUIRE_EQ(cache2.lookup_thinking("deep thought"), "sig_xyz");
+    REQUIRE_EQ(tr.usage().input_tokens, 55);
+    REQUIRE_EQ(tr.usage().cache_read_tokens, 40);
+    REQUIRE_EQ(tr.usage().output_tokens, 12);
+}
+
+AGYCM_TEST(openai_responses_request_and_stream) {
+    TranslateOptions opts;
+    opts.provider.api = ApiDialect::OpenAIResponses;
+    opts.model.id = "gpt-5";
+    opts.model.reasoning = true;
+    opts.stream = true;
+
+    auto req = gemini_to_openai_responses(sample_gemini_req(), opts);
+    REQUIRE(req.has_value());
+    REQUIRE_EQ((*req)["instructions"].as_string(), "You are a helpful coding agent.");
+    REQUIRE((*req)["input"].is_array());
+
+    OpenAIResponsesStreamTranslator tr("openai/gpt-5");
+    std::vector<JsonValue> chunks;
+    auto emit = [&](const JsonValue& c) { chunks.push_back(c); };
+    REQUIRE(tr.on_sse_event({"response.created", R"({"type":"response.created","response":{"id":"resp_1"}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"response.output_text.delta", R"({"type":"response.output_text.delta","delta":"Hello!"})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"response.completed", R"({"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":10,"output_tokens":5}}})"}, emit).has_value());
+
+    REQUIRE_EQ(chunks.size(), 2u);
+    REQUIRE_EQ(chunks[0]["candidates"].as_array()[0]["content"]["parts"].as_array()[0]["text"].as_string(), "Hello!");
+    REQUIRE_EQ(tr.usage().output_tokens, 5);
+}
+
+int main() { return agycm::test::run_all(); }

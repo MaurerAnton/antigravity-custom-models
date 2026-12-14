@@ -1,0 +1,12 @@
+{
+  "description": "C++26 OpenAI/Anthropic-compatible custom model gateway and subagent router for Google Antigravity.",
+  "displayName": "Custom Models",
+  "logo": "assets/logo.svg",
+  "name": "antigravity-custom-models",
+  "suggestedPrompts": [
+    "Show active custom models and subagent routing status",
+    "Route all Antigravity subagents to a custom OpenAI/Anthropic model",
+    "Check antigravity-custom-models gateway health and recent traffic"
+  ],
+  "version": "1.0.0"
+}
