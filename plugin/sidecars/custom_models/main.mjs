@@ -38,13 +38,19 @@ function loadHtml() {
 
 const app = new SidecarApp();
 app.page('/', () => new Response(loadHtml(), { contentType: 'text/html; charset=utf-8' }));
-app.api('/api/overview', () => proxyGateway('/api/v1/overview'), 'GET');
-app.api('/api/presets', () => proxyGateway('/api/v1/presets'), 'GET');
-app.api('/api/config', () => proxyGateway('/api/v1/config'), 'GET');
-app.api('/api/config', (data) => proxyGateway('/api/v1/config?sync=1', { method: 'PUT', body: JSON.stringify(data || {}) }), 'PUT');
-app.api('/api/providers/test', (data) => proxyGateway('/api/v1/providers/test', { method: 'POST', body: JSON.stringify(data || {}) }, 45000), 'POST');
-app.api('/api/providers/models', (data) => proxyGateway('/api/v1/providers/models', { method: 'POST', body: JSON.stringify(data || {}) }, 45000), 'POST');
-app.api('/api/antigravity/sync', (data) => proxyGateway('/api/v1/antigravity/sync', { method: 'POST', body: JSON.stringify(data || {}) }), 'POST');
-app.api('/api/metrics/reset', () => proxyGateway('/api/v1/metrics/reset', { method: 'POST', body: '{}' }), 'POST');
-app.api('/api/breaker/reset', () => proxyGateway('/api/v1/breaker/reset', { method: 'POST', body: '{}' }), 'POST');
+
+function register(route, handler, method = 'GET') {
+  app.api(`/api${route}`, handler, method);
+  app.api(`/api/v1${route}`, handler, method);
+}
+
+register('/overview', () => proxyGateway('/api/v1/overview'), 'GET');
+register('/presets', () => proxyGateway('/api/v1/presets'), 'GET');
+register('/config', () => proxyGateway('/api/v1/config'), 'GET');
+register('/config', (data) => proxyGateway('/api/v1/config?sync=1', { method: 'PUT', body: JSON.stringify(data || {}) }), 'PUT');
+register('/providers/test', (data) => proxyGateway('/api/v1/providers/test', { method: 'POST', body: JSON.stringify(data || {}) }, 45000), 'POST');
+register('/providers/models', (data) => proxyGateway('/api/v1/providers/models', { method: 'POST', body: JSON.stringify(data || {}) }, 45000), 'POST');
+register('/antigravity/sync', (data) => proxyGateway('/api/v1/antigravity/sync', { method: 'POST', body: JSON.stringify(data || {}) }), 'POST');
+register('/metrics/reset', () => proxyGateway('/api/v1/metrics/reset', { method: 'POST', body: '{}' }), 'POST');
+register('/breaker/reset', () => proxyGateway('/api/v1/breaker/reset', { method: 'POST', body: '{}' }), 'POST');
 app.run();

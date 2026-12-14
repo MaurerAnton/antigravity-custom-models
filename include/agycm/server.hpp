@@ -91,6 +91,7 @@ private:
     mutable std::mutex telemetry_mu_;
     std::uint64_t total_requests_ = 0;
     std::uint64_t subagent_requests_ = 0;
+    std::uint64_t passthrough_requests_ = 0;
     std::deque<TelemetryEvent> recent_events_;
 
     int listen_fd_ = -1;

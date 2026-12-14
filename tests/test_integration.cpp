@@ -336,6 +336,51 @@ AGYCM_TEST(end_to_end_openai_anthropic_cloudcode_and_force_all_subagents) {
     REQUIRE(cfg_put.has_value() && cfg_put->status == 200);
     REQUIRE_EQ(store.get().providers[0].api_key, "sk-secret-openai-123456");
 
+    // G) Embedded Web UI & Sidecar preload/route compatibility
+    auto ui_resp = client.request("GET", gw + "/ui", {}, "", copts);
+    REQUIRE(ui_resp.has_value() && ui_resp->status == 200);
+    REQUIRE(ui_resp->body.find("<script src=\"/preload.js\"></script>") != std::string::npos);
+    REQUIRE(ui_resp->body.find("window.sidecar.fetch") != std::string::npos);
+
+    auto preload_resp = client.request("GET", gw + "/preload.js", {}, "", copts);
+    REQUIRE(preload_resp.has_value() && preload_resp->status == 200);
+
+    auto presets_alias = client.request("GET", gw + "/api/presets", {}, "", copts);
+    REQUIRE(presets_alias.has_value() && presets_alias->status == 200);
+    REQUIRE(presets_alias->body.find("deepseek") != std::string::npos);
+
+    auto ov_alias = client.request("GET", gw + "/api/overview", {}, "", copts);
+    REQUIRE(ov_alias.has_value() && ov_alias->status == 200);
+    auto ov_j = parse_json(ov_alias->body);
+    REQUIRE(ov_j.has_value());
+    REQUIRE((*ov_j)["passthroughRequests"].as_int() >= 2);
+
+    // Adding a provider without /v1 suffix via /api/config alias persists and preserves existing secrets
+    auto cfg_j = parse_json(cfg_get->body);
+    REQUIRE(cfg_j.has_value());
+    (*cfg_j)["providers"].push_back(JsonValue::object({
+        {"id", "deepseek"},
+        {"name", "deepseek"},
+        {"api", "openai-compatible"},
+        {"baseUrl", "https://api.deepseek.com"},
+        {"apiKey", "sk-deepseek-test"},
+        {"apiKeyEnv", ""},
+        {"enabled", true},
+        {"models", JsonValue::array({JsonValue::object({
+            {"id", "deepseek-chat"},
+            {"name", "DeepSeek Chat"},
+            {"enabled", true},
+            {"reasoning", true},
+            {"supportsImages", true},
+        })})},
+    }));
+    auto cfg_put_alias = client.request("PUT", gw + "/api/config", {{"Content-Type", "application/json"}}, cfg_j->dump(), copts);
+    REQUIRE(cfg_put_alias.has_value() && cfg_put_alias->status == 200);
+    REQUIRE_EQ(store.get().providers.size(), std::size_t{3});
+    REQUIRE_EQ(store.get().providers[0].api_key, "sk-secret-openai-123456");
+    REQUIRE_EQ(store.get().providers[2].id, "deepseek");
+    REQUIRE_EQ(store.get().providers[2].api_key, "sk-deepseek-test");
+
     server.stop();
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

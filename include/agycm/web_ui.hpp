@@ -12,100 +12,118 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Antigravity Custom Models</title>
+<script src="/preload.js"></script>
 <style>
   :root {
     --bg: var(--background, #0f1117);
     --surface: var(--card, #171a23);
     --surface-2: var(--secondary, #1f2430);
-    --border: var(--border-color, #2c3345);
+    --border-c: var(--border, #2c3345);
     --text: var(--foreground, #e6eaf2);
     --muted: var(--muted-foreground, #939db4);
-    --accent: #5b8cff;
+    --accent: var(--primary, #5b8cff);
+    --accent-fg: var(--primary-foreground, #ffffff);
     --accent-hover: #4778f5;
     --ok: #38c172;
     --warn: #f59e0b;
-    --danger: #ef4444;
+    --danger: var(--error, #ef4444);
     --radius: 10px;
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; padding: 16px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    margin: 0; padding: 0;
+    font-family: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif);
     font-size: 13px; color: var(--text); background: var(--bg);
     line-height: 1.45;
   }
+  .app { padding: 16px; max-width: 980px; margin: 0 auto; }
   header {
     display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; margin-bottom: 16px; padding-bottom: 12px;
-    border-bottom: 1px solid var(--border);
+    gap: 12px; flex-wrap: wrap; margin-bottom: 14px; padding-bottom: 12px;
+    border-bottom: 1px solid var(--border-c);
   }
-  h1 { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; }
+  h1 { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .badge {
     font-size: 11px; padding: 2px 8px; border-radius: 999px;
-    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    background: var(--surface-2); border: 1px solid var(--border-c); color: var(--muted);
   }
-  .badge.ok { color: var(--ok); border-color: rgba(56,193,114,.35); background: rgba(56,193,114,.1); }
-  .badge.accent { color: var(--accent); border-color: rgba(91,140,255,.35); background: rgba(91,140,255,.12); }
+  .badge.ok { color: var(--ok); border-color: rgba(56,193,114,.4); background: rgba(56,193,114,.12); }
+  .badge.accent { color: var(--accent); border-color: rgba(91,140,255,.4); background: rgba(91,140,255,.12); }
+  .badge.danger { color: var(--danger); border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.12); }
+  .banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 12px; margin-bottom: 12px; border-radius: 8px;
+    border: 1px solid rgba(239,68,68,.45); background: rgba(239,68,68,.12); color: var(--text);
+  }
   .card {
-    background: var(--surface); border: 1px solid var(--border);
+    background: var(--surface); border: 1px solid var(--border-c);
     border-radius: var(--radius); padding: 14px; margin-bottom: 14px;
   }
   .card.highlight {
     border-color: rgba(91,140,255,.55);
     box-shadow: 0 0 0 1px rgba(91,140,255,.2) inset;
   }
-  .card h2 { font-size: 14px; margin: 0 0 8px 0; display: flex; align-items: center; justify-content: space-between; }
+  .card h2 { font-size: 14px; margin: 0 0 8px 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .muted { color: var(--muted); font-size: 12px; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 8px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 8px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
   label.inline { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 13px; cursor: pointer; }
   input[type=text], input[type=password], input[type=number], select {
     background: var(--surface-2); color: var(--text);
-    border: 1px solid var(--border); border-radius: 6px;
+    border: 1px solid var(--border-c); border-radius: 6px;
     padding: 7px 9px; font-size: 13px; width: 100%;
   }
   input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
   button {
     background: var(--surface-2); color: var(--text);
-    border: 1px solid var(--border); border-radius: 6px;
+    border: 1px solid var(--border-c); border-radius: 6px;
     padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
   }
   button:hover { border-color: var(--accent); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
   button.primary:hover { background: var(--accent-hover); }
   button.danger { color: var(--danger); border-color: rgba(239,68,68,.4); }
   table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border-c); }
   th { color: var(--muted); font-weight: 600; }
   .provider-box {
-    background: var(--surface-2); border: 1px solid var(--border);
+    background: var(--surface-2); border: 1px solid var(--border-c);
     border-radius: 8px; padding: 10px; margin-top: 10px;
   }
   .toast {
     position: fixed; bottom: 16px; right: 16px; padding: 10px 14px;
-    border-radius: 8px; background: #1e293b; border: 1px solid var(--accent);
-    color: var(--text); display: none; z-index: 99; max-width: 360px;
+    border-radius: 8px; background: var(--surface); border: 1px solid var(--accent);
+    color: var(--text); display: none; z-index: 99; max-width: 380px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.35);
   }
-  .tabs { display: flex; gap: 6px; margin-bottom: 14px; }
-  .tab { padding: 6px 12px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); cursor: pointer; }
-  .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .hidden { display: none; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
+  .tab { padding: 6px 12px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border-c); cursor: pointer; }
+  .tab.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  .hidden { display: none !important; }
+  code { font-family: var(--editor-font-family, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
 </style>
 </head>
 <body>
+<div class="app">
 <header>
   <h1>Antigravity Custom Models <span class="badge accent">C++26</span> <span id="healthBadge" class="badge">Connecting...</span></h1>
   <div class="row" style="margin:0">
-    <button onclick="syncAntigravity()">Sync Antigravity</button>
-    <button class="primary" onclick="saveConfig()">Save &amp; Apply</button>
+    <button type="button" onclick="syncAntigravity()">Sync Antigravity</button>
+    <button type="button" id="saveBtn" class="primary" onclick="saveConfig()">Save &amp; Apply</button>
   </div>
 </header>
 
+<div id="errorBanner" class="banner hidden" role="alert">
+  <span id="errorBannerText"></span>
+  <button type="button" onclick="refreshAll()">Retry</button>
+</div>
+
 <div class="tabs">
-  <button class="tab active" data-tab="subagents" onclick="switchTab('subagents')">Subagents</button>
-  <button class="tab" data-tab="providers" onclick="switchTab('providers')">Providers &amp; Models</button>
-  <button class="tab" data-tab="activity" onclick="switchTab('activity')">Activity &amp; Status</button>
+  <button type="button" class="tab active" data-tab="subagents" onclick="switchTab('subagents')">Subagents</button>
+  <button type="button" class="tab" data-tab="providers" onclick="switchTab('providers')">Providers &amp; Models</button>
+  <button type="button" class="tab" data-tab="activity" onclick="switchTab('activity')">Activity &amp; Status</button>
 </div>
 
 <!-- TAB 1: SUBAGENTS (Primary Feature) -->
@@ -119,17 +137,17 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
       When enabled, every Antigravity subagent (<code>research</code>, <code>browser</code>, <code>self</code>, <code>swarm</code>, <code>run-workflow</code>, <code>boost</code>, <code>teamwork</code>, <code>find-skills</code>, and custom subagents) is routed to your chosen OpenAI/Anthropic-compatible model &mdash; even when the parent conversation runs on a native Gemini or Claude model.
     </p>
     <label class="inline" style="margin-bottom:10px">
-      <input type="checkbox" id="forceAllSubagents" onchange="updateSubagentBadge()" />
+      <input type="checkbox" id="forceAllSubagents" onchange="updateSubagentBadge();markDirty()" />
       <strong>Route ALL subagents to custom model</strong>
     </label>
     <div class="grid2">
       <label>
         Default Subagent Custom Model
-        <select id="defaultSubagentModel"></select>
+        <select id="defaultSubagentModel" onchange="markDirty()"></select>
       </label>
       <label>
         Default Subagent Effort
-        <select id="defaultSubagentEffort">
+        <select id="defaultSubagentEffort" onchange="markDirty()">
           <option value="">Model default</option>
           <option value="off">Off</option>
           <option value="minimal">Minimal</option>
@@ -142,11 +160,11 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
     </div>
     <div class="row" style="margin-top:12px">
       <label class="inline">
-        <input type="checkbox" id="interceptCloudCodeSubagents" />
+        <input type="checkbox" id="interceptCloudCodeSubagents" onchange="markDirty()" />
         Intercept subagents from native CloudCode parent models
       </label>
       <label class="inline">
-        <input type="checkbox" id="injectInvokeSubagentBridge" />
+        <input type="checkbox" id="injectInvokeSubagentBridge" onchange="markDirty()" />
         Enable deterministic <code>invoke_subagent</code> bridge &amp; custom model selector
       </label>
     </div>
@@ -171,11 +189,13 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
     <div class="grid2">
       <label>
         Preset
-        <select id="presetSelect" onchange="applyPreset()"></select>
+        <select id="presetSelect" onchange="applyPreset()">
+          <option value="">-- Loading presets... --</option>
+        </select>
       </label>
       <label>
         Provider ID
-        <input type="text" id="newProvId" placeholder="e.g. openrouter" />
+        <input type="text" id="newProvId" placeholder="e.g. deepseek or openrouter" />
       </label>
       <label>
         API Protocol
@@ -199,7 +219,7 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
       </label>
       <label>
         Initial Model ID
-        <input type="text" id="newModelId" placeholder="e.g. claude-sonnet-4-5 or gpt-5" />
+        <input type="text" id="newModelId" placeholder="e.g. deepseek-chat or claude-sonnet-4-5" />
       </label>
       <label>
         Display Name
@@ -209,7 +229,7 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
     <div class="row">
       <label class="inline"><input type="checkbox" id="newModelReasoning" /> Reasoning / Thinking</label>
       <label class="inline"><input type="checkbox" id="newModelImages" /> Vision (Images)</label>
-      <button class="primary" onclick="addProvider()">+ Add Provider &amp; Model</button>
+      <button type="button" id="addProviderBtn" class="primary" onclick="addProvider()">+ Add Provider &amp; Model</button>
     </div>
   </div>
 
@@ -221,9 +241,9 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
   <div class="card">
     <h2>Antigravity Integration Options</h2>
     <div class="row">
-      <label class="inline"><input type="checkbox" id="unlockOrchestrator" /> Unlock Orchestrator mode with custom models</label>
-      <label class="inline"><input type="checkbox" id="promptCacheControl" /> Enable Anthropic prompt cache breakpoints</label>
-      <label class="inline"><input type="checkbox" id="fallbackEnabled" /> Enable fallback chain</label>
+      <label class="inline"><input type="checkbox" id="unlockOrchestrator" onchange="markDirty()" /> Unlock Orchestrator mode with custom models</label>
+      <label class="inline"><input type="checkbox" id="promptCacheControl" onchange="markDirty()" /> Enable Anthropic prompt cache breakpoints</label>
+      <label class="inline"><input type="checkbox" id="fallbackEnabled" onchange="markDirty()" /> Enable fallback chain</label>
     </div>
   </div>
 </section>
@@ -231,11 +251,11 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
 <!-- TAB 3: ACTIVITY & STATUS -->
 <section id="tab-activity" class="hidden">
   <div class="card">
-    <h2>Gateway Status <button onclick="refreshAll()">Refresh</button></h2>
+    <h2>Gateway Status <button type="button" onclick="refreshAll()">Refresh</button></h2>
     <div id="statusSummary" class="muted">Loading...</div>
   </div>
   <div class="card">
-    <h2>Recent Requests <button onclick="resetMetrics()">Reset Stats</button></h2>
+    <h2>Recent Custom-Model Requests <button type="button" onclick="resetMetrics()">Reset Stats</button></h2>
     <table>
       <thead>
         <tr><th>Target Model</th><th>Route</th><th>Subagent</th><th>Status</th><th>Tokens (In/Out)</th><th>Latency</th></tr>
@@ -246,20 +266,101 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
 </section>
 
 <div id="toast" class="toast"></div>
+</div>
 
 <script>
 const MODES = ['research','browser','self','swarm','run-workflow','boost','teamwork','find-skills','image-generator'];
-let CFG = null;
+
+function makeDefaultConfig() {
+  return {
+    server: { host: '127.0.0.1', port: 24190, upstreamTimeoutSec: 180, allowInsecureLan: false, maxConcurrent: 32, maxRpm: 120 },
+    routing: {
+      defaultModel: '', tierMap: {}, backgroundGuard: false, backgroundModel: '', backgroundEffort: 'minimal',
+      compactionEffort: '', multimodalAutoRoute: false, multimodalModel: '', promptCacheControl: true,
+      fallbackEnabled: true, fallbackOrder: [], fallbackOnStatuses: [],
+      subagents: {
+        forceAllSubagents: false, defaultModel: '', defaultEffort: '',
+        interceptCloudCodeSubagents: true, injectInvokeSubagentBridge: true, perMode: {}
+      }
+    },
+    antigravity: { modelPrefix: '', unlockOrchestrator: false, vscodeExtension: false, extraOrchestrators: [], settingsPath: '', hubSettingsPath: '', ideSettingsPath: '' },
+    providers: []
+  };
+}
+
+let CFG = makeDefaultConfig();
+let CFG_LOADED = false;
+let DIRTY = false;
 let PRESETS = [];
 
-// Works both inside Antigravity Sidecar (window.sidecar.fetch + /api) and standalone browser (/api/v1)
-const IS_SIDECAR = !!(window.sidecar && typeof window.sidecar.fetch === 'function');
-const API_PREFIX = IS_SIDECAR ? '/api' : '/api/v1';
+function ensureConfigShape(cfg) {
+  const base = makeDefaultConfig();
+  const c = (cfg && typeof cfg === 'object') ? cfg : base;
+  c.server = { ...base.server, ...(c.server || {}) };
+  c.routing = { ...base.routing, ...(c.routing || {}) };
+  c.routing.subagents = { ...base.routing.subagents, ...(c.routing.subagents || {}) };
+  if (!c.routing.subagents.perMode || typeof c.routing.subagents.perMode !== 'object') {
+    c.routing.subagents.perMode = {};
+  }
+  c.antigravity = { ...base.antigravity, ...(c.antigravity || {}) };
+  if (!Array.isArray(c.providers)) c.providers = [];
+  return c;
+}
 
-function apiFetch(path, opts) {
-  const url = API_PREFIX + path;
-  if (IS_SIDECAR) return window.sidecar.fetch(url, opts);
-  return window.fetch(url, opts);
+function esc(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function hasSidecarBridge() {
+  return !!(window.sidecar && typeof window.sidecar.fetch === 'function');
+}
+
+function isSidecarEnv() {
+  if (hasSidecarBridge()) return true;
+  if (typeof window.__ANTIGRAVITY_SIDECAR_CONFIG__ === 'object' && window.__ANTIGRAVITY_SIDECAR_CONFIG__) return true;
+  if (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__) return true;
+  return new URLSearchParams(location.search).has('token');
+}
+
+function apiUrl(path) {
+  return (isSidecarEnv() ? '/api' : '/api/v1') + path;
+}
+
+async function apiJson(path, opts = {}) {
+  const url = apiUrl(path);
+  let res;
+  if (hasSidecarBridge()) {
+    res = await window.sidecar.fetch(url, opts);
+  } else {
+    const tok = new URLSearchParams(location.search).get('token');
+    const finalUrl = tok ? (url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(tok)) : url;
+    res = await window.fetch(finalUrl, opts);
+  }
+  const text = await res.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text || ('HTTP ' + res.status) }; }
+  return { ok: res.ok && !data.offline, status: res.status, data };
+}
+
+function showError(msg) {
+  const b = document.getElementById('errorBanner');
+  document.getElementById('errorBannerText').textContent = msg;
+  b.classList.remove('hidden');
+}
+
+function clearError() {
+  document.getElementById('errorBanner').classList.add('hidden');
+}
+
+function markDirty(flag = true) {
+  DIRTY = flag;
+  const btn = document.getElementById('saveBtn');
+  if (btn) btn.textContent = DIRTY ? 'Save & Apply *' : 'Save & Apply';
 }
 
 function toast(msg) {
@@ -267,7 +368,7 @@ function toast(msg) {
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3500);
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4000);
 }
 
 function switchTab(name) {
@@ -279,8 +380,7 @@ function switchTab(name) {
 
 function allEnabledModelRefs() {
   const refs = [];
-  if (!CFG || !CFG.providers) return refs;
-  for (const p of CFG.providers) {
+  for (const p of (CFG.providers || [])) {
     if (!p.enabled) continue;
     for (const m of (p.models || [])) {
       if (!m.enabled) continue;
@@ -335,8 +435,8 @@ function renderSubagents() {
   for (const mode of MODES) {
     const entry = (sub.perMode && sub.perMode[mode]) || { model: '', effort: '' };
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td><code>${mode}</code></td><td><select data-mode-model="${mode}"></select></td><td>
-      <select data-mode-effort="${mode}">
+    tr.innerHTML = `<td><code>${esc(mode)}</code></td><td><select data-mode-model="${esc(mode)}" onchange="markDirty()"></select></td><td>
+      <select data-mode-effort="${esc(mode)}" onchange="markDirty()">
         <option value="">Default</option>
         <option value="off">Off</option>
         <option value="minimal">Minimal</option>
@@ -356,48 +456,82 @@ function renderProviders() {
   container.innerHTML = '';
   if (!CFG.providers || CFG.providers.length === 0) {
     container.innerHTML = '<p class="muted">No providers configured yet. Add an OpenAI-compatible or Anthropic-compatible provider above.</p>';
-    return;
+  } else {
+    CFG.providers.forEach((p, pi) => {
+      const div = document.createElement('div');
+      div.className = 'provider-box';
+      const modelsHtml = (p.models || []).map((m, mi) => `
+        <tr>
+          <td><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="toggleModelEnabled(${pi},${mi},this.checked)" /></td>
+          <td><strong>${esc(m.name || m.id)}</strong><br><span class="muted">${esc(p.id)}/${esc(m.id)}</span></td>
+          <td>${m.reasoning ? 'Thinking' : 'Standard'}${m.supportsImages ? ' &middot; Vision' : ''}</td>
+          <td>${Math.round((m.contextWindow||200000)/1000)}k / ${Math.round((m.maxOutputTokens||16384)/1000)}k</td>
+          <td><button type="button" class="danger" onclick="removeModel(${pi},${mi})">Remove</button></td>
+        </tr>`).join('');
+      const keyStatus = p.apiKeyEnv ? `env:${p.apiKeyEnv}` : (p.apiKey ? 'key saved' : 'no key');
+      div.innerHTML = `
+        <div class="row" style="margin:0;justify-content:space-between">
+          <div>
+            <label class="inline">
+              <input type="checkbox" ${p.enabled ? 'checked' : ''} onchange="toggleProviderEnabled(${pi},this.checked)" />
+              <strong>${esc(p.name || p.id)}</strong>
+              <span class="badge">${esc(p.api)}</span>
+              <span class="badge">${esc(keyStatus)}</span>
+              <span class="muted">${esc(p.baseUrl)}</span>
+            </label>
+          </div>
+          <div class="row" style="margin:0">
+            <button type="button" onclick="discoverModels(${pi})">Fetch Models</button>
+            <button type="button" onclick="testProvider(${pi})">Test</button>
+            <button type="button" onclick="toggleInlineAddModel(${pi})">+ Model</button>
+            <button type="button" class="danger" onclick="deleteProvider(${pi})">Delete</button>
+          </div>
+        </div>
+        <div id="add-model-row-${pi}" class="row hidden" style="margin-top:8px">
+          <input type="text" id="add-model-id-${pi}" placeholder="Model ID (e.g. deepseek-reasoner)" style="flex:2;min-width:160px" />
+          <input type="text" id="add-model-name-${pi}" placeholder="Display name (optional)" style="flex:1;min-width:120px" />
+          <button type="button" class="primary" onclick="commitInlineAddModel(${pi})">Add</button>
+        </div>
+        <table><thead><tr><th>On</th><th>Model</th><th>Capabilities</th><th>Ctx / Out</th><th></th></tr></thead><tbody>${modelsHtml || '<tr><td colspan="5" class="muted">No models yet &mdash; click "+ Model" or "Fetch Models".</td></tr>'}</tbody></table>`;
+      container.appendChild(div);
+    });
   }
-  CFG.providers.forEach((p, pi) => {
-    const div = document.createElement('div');
-    div.className = 'provider-box';
-    const modelsHtml = (p.models || []).map((m, mi) => `
-      <tr>
-        <td><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="CFG.providers[${pi}].models[${mi}].enabled=this.checked;renderSubagents()" /></td>
-        <td><strong>${m.name || m.id}</strong><br><span class="muted">${p.id}/${m.id}</span></td>
-        <td>${m.reasoning ? 'Thinking' : 'Standard'}${m.supportsImages ? ' · Vision' : ''}</td>
-        <td>${Math.round((m.contextWindow||200000)/1000)}k / ${Math.round((m.maxOutputTokens||16384)/1000)}k</td>
-        <td><button class="danger" onclick="CFG.providers[${pi}].models.splice(${mi},1);renderProviders();renderSubagents()">Remove</button></td>
-      </tr>`).join('');
-    div.innerHTML = `
-      <div class="row" style="margin:0;justify-content:space-between">
-        <div>
-          <label class="inline">
-            <input type="checkbox" ${p.enabled ? 'checked' : ''} onchange="CFG.providers[${pi}].enabled=this.checked;renderSubagents()" />
-            <strong>${p.name || p.id}</strong>
-            <span class="badge">${p.api}</span>
-            <span class="muted">${p.baseUrl}</span>
-          </label>
-        </div>
-        <div class="row" style="margin:0">
-          <button onclick="discoverModels(${pi})">Fetch Models</button>
-          <button onclick="testProvider(${pi})">Test</button>
-          <button onclick="toggleInlineAddModel(${pi})">+ Model</button>
-          <button class="danger" onclick="CFG.providers.splice(${pi},1);renderProviders();renderSubagents()">Delete</button>
-        </div>
-      </div>
-      <div id="add-model-row-${pi}" class="row hidden" style="margin-top:8px">
-        <input type="text" id="add-model-id-${pi}" placeholder="Model ID (e.g. claude-sonnet-4-5)" style="flex:2;min-width:160px" />
-        <input type="text" id="add-model-name-${pi}" placeholder="Display name (optional)" style="flex:1;min-width:120px" />
-        <button class="primary" onclick="commitInlineAddModel(${pi})">Add</button>
-      </div>
-      <table><thead><tr><th>On</th><th>Model</th><th>Capabilities</th><th>Ctx / Out</th><th></th></tr></thead><tbody>${modelsHtml}</tbody></table>`;
-    container.appendChild(div);
-  });
 
   document.getElementById('unlockOrchestrator').checked = !!CFG.antigravity.unlockOrchestrator;
   document.getElementById('promptCacheControl').checked = CFG.routing.promptCacheControl !== false;
   document.getElementById('fallbackEnabled').checked = CFG.routing.fallbackEnabled !== false;
+}
+
+function toggleProviderEnabled(pi, val) {
+  CFG.providers[pi].enabled = !!val;
+  renderSubagents();
+  markDirty();
+}
+
+function toggleModelEnabled(pi, mi, val) {
+  CFG.providers[pi].models[mi].enabled = !!val;
+  renderSubagents();
+  markDirty();
+}
+
+async function removeModel(pi, mi) {
+  const prev = JSON.parse(JSON.stringify(CFG));
+  CFG.providers[pi].models.splice(mi, 1);
+  renderProviders();
+  renderSubagents();
+  if (!(await saveConfig('Model removed & saved'))) {
+    CFG = prev; renderProviders(); renderSubagents();
+  }
+}
+
+async function deleteProvider(pi) {
+  const prev = JSON.parse(JSON.stringify(CFG));
+  CFG.providers.splice(pi, 1);
+  renderProviders();
+  renderSubagents();
+  if (!(await saveConfig('Provider deleted & saved'))) {
+    CFG = prev; renderProviders(); renderSubagents();
+  }
 }
 
 function applyPreset() {
@@ -411,42 +545,75 @@ function applyPreset() {
   document.getElementById('newModelId').value = pr.defaultModel || '';
 }
 
-function addProvider() {
-  const id = document.getElementById('newProvId').value.trim();
-  const api = document.getElementById('newProvApi').value;
-  const baseUrl = document.getElementById('newProvUrl').value.trim();
-  const apiKey = document.getElementById('newProvKey').value.trim();
-  const apiKeyEnv = document.getElementById('newProvKeyEnv').value.trim();
-  const modelId = document.getElementById('newModelId').value.trim();
-  const modelName = document.getElementById('newModelName').value.trim();
-  if (!id || !baseUrl) { toast('Provider ID and Base URL are required'); return; }
-  const models = [];
-  if (modelId) {
-    models.push({
-      id: modelId, name: modelName || modelId, alias: '', enabled: true, hidden: false,
-      reasoning: document.getElementById('newModelReasoning').checked,
-      supportsTools: true,
-      supportsImages: document.getElementById('newModelImages').checked,
-      supportsVideo: false, contextWindow: 200000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
-      roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
-    });
+async function addProvider() {
+  const btn = document.getElementById('addProviderBtn');
+  try {
+    if (!CFG_LOADED) {
+      await refreshAll();
+      if (!CFG_LOADED) {
+        toast('Cannot connect to gateway — click Retry');
+        return;
+      }
+    }
+    const id = document.getElementById('newProvId').value.trim();
+    const api = document.getElementById('newProvApi').value;
+    const baseUrl = document.getElementById('newProvUrl').value.trim();
+    const apiKey = document.getElementById('newProvKey').value.trim();
+    const apiKeyEnv = document.getElementById('newProvKeyEnv').value.trim();
+    const modelId = document.getElementById('newModelId').value.trim();
+    const modelName = document.getElementById('newModelName').value.trim();
+    if (!id || !baseUrl) {
+      toast('Provider ID and Base URL are required');
+      return;
+    }
+    btn.disabled = true;
+    const prev = JSON.parse(JSON.stringify(CFG));
+    const models = [];
+    if (modelId) {
+      models.push({
+        id: modelId, name: modelName || modelId, alias: '', enabled: true, hidden: false,
+        reasoning: document.getElementById('newModelReasoning').checked,
+        supportsTools: true,
+        supportsImages: document.getElementById('newModelImages').checked,
+        supportsVideo: false, contextWindow: 200000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
+        roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
+      });
+    }
+    const existing = CFG.providers.find(p => p.id === id);
+    if (existing) {
+      existing.api = api;
+      existing.baseUrl = baseUrl;
+      if (apiKey) existing.apiKey = apiKey;
+      if (apiKeyEnv || !apiKey) existing.apiKeyEnv = apiKeyEnv;
+      if (models.length) {
+        const idx = (existing.models || []).findIndex(m => m.id === models[0].id);
+        if (idx >= 0) existing.models[idx] = models[0];
+        else existing.models.push(models[0]);
+      }
+    } else {
+      CFG.providers.push({
+        id, name: id, api, baseUrl, apiKey, apiKeyEnv, enabled: true,
+        preserveReasoning: false, customHeaders: {}, models
+      });
+    }
+    renderProviders();
+    renderSubagents();
+    const ok = await saveConfig(`Saved provider "${id}" & synced to Antigravity!`);
+    if (ok) {
+      document.getElementById('newProvKey').value = '';
+      document.getElementById('newModelId').value = '';
+      document.getElementById('newModelName').value = '';
+    } else {
+      CFG = prev;
+      renderProviders();
+      renderSubagents();
+    }
+  } catch (err) {
+    showError('Add provider failed: ' + (err?.message || err));
+    toast('Add provider failed: ' + (err?.message || err));
+  } finally {
+    btn.disabled = false;
   }
-  const existing = CFG.providers.find(p => p.id === id);
-  if (existing) {
-    existing.api = api; existing.baseUrl = baseUrl;
-    if (apiKey) existing.apiKey = apiKey;
-    existing.apiKeyEnv = apiKeyEnv;
-    if (models.length) existing.models.push(models[0]);
-  } else {
-    CFG.providers.push({
-      id, name: id, api, baseUrl, apiKey, apiKeyEnv, enabled: true,
-      preserveReasoning: false, customHeaders: {}, models
-    });
-  }
-  document.getElementById('newProvKey').value = '';
-  renderProviders();
-  renderSubagents();
-  toast('Provider staged — click Save & Apply to persist');
 }
 
 function toggleInlineAddModel(pi) {
@@ -454,21 +621,28 @@ function toggleInlineAddModel(pi) {
   if (row) row.classList.toggle('hidden');
 }
 
-function commitInlineAddModel(pi) {
-  const idEl = document.getElementById('add-model-id-' + pi);
-  const nameEl = document.getElementById('add-model-name-' + pi);
-  const id = (idEl?.value || '').trim();
-  if (!id) { toast('Enter a model ID'); return; }
-  const name = (nameEl?.value || '').trim() || id;
-  CFG.providers[pi].models.push({
-    id, name, alias: '', enabled: true, hidden: false,
-    reasoning: false, supportsTools: true, supportsImages: true, supportsVideo: false,
-    contextWindow: 200000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
-    roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
-  });
-  renderProviders();
-  renderSubagents();
-  toast('Model added — click Save & Apply');
+async function commitInlineAddModel(pi) {
+  try {
+    const idEl = document.getElementById('add-model-id-' + pi);
+    const nameEl = document.getElementById('add-model-name-' + pi);
+    const id = (idEl?.value || '').trim();
+    if (!id) { toast('Enter a model ID'); return; }
+    const name = (nameEl?.value || '').trim() || id;
+    const prev = JSON.parse(JSON.stringify(CFG));
+    CFG.providers[pi].models.push({
+      id, name, alias: '', enabled: true, hidden: false,
+      reasoning: false, supportsTools: true, supportsImages: true, supportsVideo: false,
+      contextWindow: 200000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
+      roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
+    });
+    renderProviders();
+    renderSubagents();
+    if (!(await saveConfig(`Added model "${id}" & saved`))) {
+      CFG = prev; renderProviders(); renderSubagents();
+    }
+  } catch (err) {
+    toast('Add model failed: ' + (err?.message || err));
+  }
 }
 
 function collectFormIntoConfig() {
@@ -479,8 +653,10 @@ function collectFormIntoConfig() {
   CFG.routing.subagents.injectInvokeSubagentBridge = document.getElementById('injectInvokeSubagentBridge').checked;
   CFG.routing.subagents.perMode = {};
   for (const mode of MODES) {
-    const m = document.querySelector(`[data-mode-model="${mode}"]`).value;
-    const e = document.querySelector(`[data-mode-effort="${mode}"]`).value;
+    const mEl = document.querySelector(`[data-mode-model="${mode}"]`);
+    const eEl = document.querySelector(`[data-mode-effort="${mode}"]`);
+    const m = mEl ? mEl.value : '';
+    const e = eEl ? eEl.value : '';
     if (m || e) CFG.routing.subagents.perMode[mode] = { model: m, effort: e };
   }
   CFG.antigravity.unlockOrchestrator = document.getElementById('unlockOrchestrator').checked;
@@ -488,103 +664,173 @@ function collectFormIntoConfig() {
   CFG.routing.fallbackEnabled = document.getElementById('fallbackEnabled').checked;
 }
 
-async function saveConfig() {
-  collectFormIntoConfig();
-  const res = await apiFetch(IS_SIDECAR ? '/config' : '/config?sync=1', {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CFG)
-  });
-  const data = await res.json();
-  if (!res.ok) { toast('Save failed: ' + (data.error || res.status)); return; }
-  CFG = data.config || CFG;
-  renderProviders();
-  renderSubagents();
-  toast('Saved & synced to Antigravity!');
+async function saveConfig(successMsg) {
+  try {
+    collectFormIntoConfig();
+    const path = isSidecarEnv() ? '/config' : '/config?sync=1';
+    const { ok, status, data } = await apiJson(path, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(CFG)
+    });
+    if (!ok) {
+      const msg = data.error || ('HTTP ' + status);
+      showError('Save failed: ' + msg);
+      toast('Save failed: ' + msg);
+      return false;
+    }
+    clearError();
+    if (data.config) CFG = ensureConfigShape(data.config);
+    CFG_LOADED = true;
+    markDirty(false);
+    renderProviders();
+    renderSubagents();
+    toast(successMsg || 'Saved & synced to Antigravity!');
+    refreshOverview().catch(() => {});
+    return true;
+  } catch (err) {
+    const msg = err?.message || String(err);
+    showError('Save failed: ' + msg);
+    toast('Save failed: ' + msg);
+    return false;
+  }
 }
 
 async function syncAntigravity() {
-  const res = await apiFetch('/antigravity/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  const data = await res.json();
-  toast(res.ok ? 'Antigravity integration synced' : ('Sync error: ' + (data.error || res.status)));
+  try {
+    const { ok, status, data } = await apiJson('/antigravity/sync', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    toast(ok ? 'Antigravity integration synced' : ('Sync error: ' + (data.error || status)));
+  } catch (err) {
+    toast('Sync error: ' + (err?.message || err));
+  }
 }
 
 async function testProvider(pi) {
-  const p = CFG.providers[pi];
-  toast('Testing ' + p.id + '...');
-  const res = await apiFetch('/providers/test', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providerId: p.id })
-  });
-  const data = await res.json();
-  toast(data.ok ? `OK (${data.latencyMs} ms, ${data.modelCount || 0} models)` : ('Failed: ' + (data.error || res.status)));
+  try {
+    const p = CFG.providers[pi];
+    toast('Testing ' + p.id + '...');
+    const { ok, status, data } = await apiJson('/providers/test', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providerId: p.id })
+    });
+    toast(ok && data.ok
+      ? `OK (${data.latencyMs} ms, ${data.modelCount || 0} models)`
+      : ('Test failed: ' + (data.error || ('HTTP ' + status))));
+  } catch (err) {
+    toast('Test failed: ' + (err?.message || err));
+  }
 }
 
 async function discoverModels(pi) {
-  const p = CFG.providers[pi];
-  toast('Fetching models from ' + p.id + '...');
-  const res = await apiFetch('/providers/models', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providerId: p.id })
-  });
-  const data = await res.json();
-  if (!res.ok || !data.models) { toast('Fetch failed: ' + (data.error || res.status)); return; }
-  const existing = new Set((p.models || []).map(m => m.id));
-  let added = 0;
-  for (const mid of data.models.slice(0, 30)) {
-    if (!existing.has(mid)) {
-      p.models.push({
-        id: mid, name: mid, alias: '', enabled: true, hidden: false, reasoning: false,
-        supportsTools: true, supportsImages: false, supportsVideo: false,
-        contextWindow: 128000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
-        roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
-      });
-      added++;
+  try {
+    const p = CFG.providers[pi];
+    toast('Fetching models from ' + p.id + '...');
+    const { ok, status, data } = await apiJson('/providers/models', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providerId: p.id })
+    });
+    if (!ok || !Array.isArray(data.models)) {
+      toast('Fetch failed: ' + (data.error || ('HTTP ' + status)));
+      return;
     }
+    const existing = new Set((p.models || []).map(m => m.id));
+    let added = 0;
+    for (const mid of data.models.slice(0, 30)) {
+      if (!existing.has(mid)) {
+        p.models.push({
+          id: mid, name: mid, alias: '', enabled: true, hidden: false, reasoning: false,
+          supportsTools: true, supportsImages: false, supportsVideo: false,
+          contextWindow: 128000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
+          roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
+        });
+        added++;
+      }
+    }
+    renderProviders();
+    renderSubagents();
+    if (added > 0) {
+      await saveConfig(`Discovered ${data.models.length} models (added ${added} & saved)`);
+    } else {
+      toast(`Discovered ${data.models.length} models (all already configured)`);
+    }
+  } catch (err) {
+    toast('Fetch failed: ' + (err?.message || err));
   }
-  renderProviders();
-  renderSubagents();
-  toast(`Discovered ${data.models.length} models (added ${added}). Click Save & Apply.`);
 }
 
 async function resetMetrics() {
-  await apiFetch('/metrics/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  refreshOverview();
+  try {
+    await apiJson('/metrics/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    await refreshOverview();
+  } catch (err) {
+    toast('Reset failed: ' + (err?.message || err));
+  }
 }
 
 async function refreshOverview() {
-  const res = await apiFetch('/overview');
-  if (!res.ok) return;
-  const ov = await res.json();
+  const { ok, status, data: ov } = await apiJson('/overview');
   const b = document.getElementById('healthBadge');
+  if (!ok) {
+    b.textContent = 'Offline';
+    b.className = 'badge danger';
+    throw new Error(ov.error || ('HTTP ' + status));
+  }
   b.textContent = `Online · ${ov.uptimeSec}s`;
   b.className = 'badge ok';
+  const passCount = typeof ov.passthroughRequests === 'number' ? ` · Native passthrough: <strong>${ov.passthroughRequests}</strong>` : '';
   document.getElementById('statusSummary').innerHTML =
-    `Endpoint: <code>${ov.endpoint}</code> · Total requests: <strong>${ov.totalRequests}</strong> · Subagent requests: <strong>${ov.subagentRequests}</strong> · Force-all subagents: <strong>${ov.forceAllSubagents ? 'ON' : 'OFF'}</strong>`;
+    `Endpoint: <code>${esc(ov.endpoint)}</code> · Custom requests: <strong>${ov.totalRequests}</strong> · Subagent requests: <strong>${ov.subagentRequests}</strong>${passCount} · Force-all subagents: <strong>${ov.forceAllSubagents ? 'ON' : 'OFF'}</strong>`;
   const body = document.getElementById('recentBody');
   body.innerHTML = '';
-  for (const ev of (ov.recent || []).slice().reverse()) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td><code>${ev.targetRef}</code></td><td>${ev.routeReason}</td><td>${ev.subagentMode || '-'}</td><td>${ev.status}</td><td>${ev.inputTokens}/${ev.outputTokens}</td><td>${ev.latencyMs} ms</td>`;
-    body.appendChild(tr);
+  const recent = (ov.recent || []).slice().reverse();
+  if (recent.length === 0) {
+    body.innerHTML = '<tr><td colspan="6" class="muted">No custom-model requests yet.</td></tr>';
+  } else {
+    for (const ev of recent) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td><code>${esc(ev.targetRef)}</code></td><td>${esc(ev.routeReason)}</td><td>${esc(ev.subagentMode || '-')}</td><td>${esc(ev.status)}</td><td>${ev.inputTokens}/${ev.outputTokens}</td><td>${ev.latencyMs} ms</td>`;
+      body.appendChild(tr);
+    }
   }
 }
 
 async function refreshAll() {
-  const [cfgRes, prRes] = await Promise.all([apiFetch('/config'), apiFetch('/presets')]);
-  CFG = await cfgRes.json();
-  const prData = await prRes.json();
-  PRESETS = prData.presets || [];
-  const ps = document.getElementById('presetSelect');
-  ps.innerHTML = '<option value="">-- Choose a preset --</option>';
-  for (const p of PRESETS) {
-    const o = document.createElement('option');
-    o.value = p.id;
-    o.textContent = p.name;
-    ps.appendChild(o);
+  try {
+    const [cfgRes, prRes] = await Promise.all([apiJson('/config'), apiJson('/presets')]);
+    if (!cfgRes.ok) throw new Error('config: ' + (cfgRes.data.error || ('HTTP ' + cfgRes.status)));
+    if (!prRes.ok) throw new Error('presets: ' + (prRes.data.error || ('HTTP ' + prRes.status)));
+    CFG = ensureConfigShape(cfgRes.data);
+    CFG_LOADED = true;
+    PRESETS = prRes.data.presets || [];
+    const ps = document.getElementById('presetSelect');
+    ps.innerHTML = '<option value="">-- Choose a preset --</option>';
+    for (const p of PRESETS) {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.name;
+      ps.appendChild(o);
+    }
+    markDirty(false);
+    renderProviders();
+    renderSubagents();
+    await refreshOverview();
+    clearError();
+  } catch (err) {
+    const b = document.getElementById('healthBadge');
+    b.textContent = 'Offline';
+    b.className = 'badge danger';
+    const msg = 'Gateway unreachable: ' + (err?.message || err);
+    showError(msg);
+    toast(msg);
   }
-  renderProviders();
-  renderSubagents();
-  await refreshOverview();
 }
 
-refreshAll().catch(err => toast('Gateway offline: ' + err));
+renderProviders();
+renderSubagents();
+refreshAll();
+setInterval(() => {
+  if (!document.hidden && CFG_LOADED) refreshOverview().catch(() => {});
+}, 10000);
 </script>
 </body>
 </html>

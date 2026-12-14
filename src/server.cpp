@@ -811,6 +811,15 @@ void GatewayServer::dispatch_request(const HttpRequest& req, StreamWriter& write
         return;
     }
 
+    if (req.path == "/preload.js" && req.method == "GET") {
+        if (!check_admin_access(req, writer)) return;
+        HttpHeaders h;
+        set_header(h, "Content-Type", "application/javascript; charset=utf-8");
+        set_header(h, "Cache-Control", "no-store");
+        writer.send_full(200, h, "/* Antigravity Custom Models standalone mode */\n");
+        return;
+    }
+
     if (req.path == "/" || req.path == "/ui" || req.path == "/ui/") {
         if (!check_admin_access(req, writer)) return;
         HttpHeaders h;
@@ -820,7 +829,7 @@ void GatewayServer::dispatch_request(const HttpRequest& req, StreamWriter& write
         return;
     }
 
-    if (req.path.starts_with("/api/v1/")) {
+    if (req.path.starts_with("/api/")) {
         if (!check_admin_access(req, writer)) return;
         handle_admin_api(req, writer);
         return;
@@ -848,16 +857,23 @@ void GatewayServer::dispatch_request(const HttpRequest& req, StreamWriter& write
 }
 
 void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& writer) {
-    if (req.path == "/api/v1/overview" && req.method == "GET") {
+    // Accept both /api/v1/... (standalone gateway) and /api/... (Sidecar-compatible alias)
+    std::string api_path = req.path;
+    if (api_path.starts_with("/api/") && !api_path.starts_with("/api/v1/")) {
+        api_path = "/api/v1/" + api_path.substr(5);
+    }
+
+    if (api_path == "/api/v1/overview" && req.method == "GET") {
         Config cfg = store_.get();
         auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
                           std::chrono::steady_clock::now() - started_at_).count();
         JsonArray recent;
-        std::uint64_t total = 0, sub_total = 0;
+        std::uint64_t total = 0, sub_total = 0, pass_total = 0;
         {
             std::scoped_lock lk(telemetry_mu_);
             total = total_requests_;
             sub_total = subagent_requests_;
+            pass_total = passthrough_requests_;
             for (const auto& ev : recent_events_) {
                 recent.push_back(JsonValue::object({
                     {"id", ev.id},
@@ -885,6 +901,7 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
             {"uptimeSec", uptime},
             {"totalRequests", static_cast<std::int64_t>(total)},
             {"subagentRequests", static_cast<std::int64_t>(sub_total)},
+            {"passthroughRequests", static_cast<std::int64_t>(pass_total)},
             {"forceAllSubagents", cfg.routing.subagents.force_all_subagents},
             {"defaultSubagentModel", cfg.routing.subagents.default_model},
             {"recent", std::move(recent)},
@@ -892,7 +909,7 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
         return;
     }
 
-    if (req.path == "/api/v1/presets" && req.method == "GET") {
+    if (api_path == "/api/v1/presets" && req.method == "GET") {
         JsonArray arr;
         for (const auto& pr : builtin_presets()) {
             arr.push_back(JsonValue::object({
@@ -909,7 +926,7 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
         return;
     }
 
-    if (req.path == "/api/v1/config") {
+    if (api_path == "/api/v1/config") {
         if (req.method == "GET") {
             write_json_resp(writer, 200, config_to_json(store_.get(), true));
             return;
@@ -946,7 +963,7 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
         return;
     }
 
-    if ((req.path == "/api/v1/providers/test" || req.path == "/api/v1/providers/models") && req.method == "POST") {
+    if ((api_path == "/api/v1/providers/test" || api_path == "/api/v1/providers/models") && req.method == "POST") {
         auto parsed = parse_json(req.body);
         if (!parsed || !parsed->is_object()) {
             write_json_resp(writer, 400, JsonValue::object({{"error", "invalid JSON body"}}));
@@ -1007,7 +1024,7 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
         return;
     }
 
-    if (req.path == "/api/v1/antigravity/sync" && req.method == "POST") {
+    if (api_path == "/api/v1/antigravity/sync" && req.method == "POST") {
         auto sync = apply_antigravity_sync(store_.get());
         if (!sync) {
             write_json_resp(writer, 500, JsonValue::object({{"ok", false}, {"error", sync.error()}}));
@@ -1017,16 +1034,17 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
         return;
     }
 
-    if (req.path == "/api/v1/metrics/reset" && req.method == "POST") {
+    if (api_path == "/api/v1/metrics/reset" && req.method == "POST") {
         std::scoped_lock lk(telemetry_mu_);
         total_requests_ = 0;
         subagent_requests_ = 0;
+        passthrough_requests_ = 0;
         recent_events_.clear();
         write_json_resp(writer, 200, JsonValue::object({{"ok", true}}));
         return;
     }
 
-    if (req.path == "/api/v1/breaker/reset" && req.method == "POST") {
+    if (api_path == "/api/v1/breaker/reset" && req.method == "POST") {
         guard_.reset_breakers();
         write_json_resp(writer, 200, JsonValue::object({{"ok", true}}));
         return;
@@ -1586,6 +1604,11 @@ void GatewayServer::proxy_upstream_and_mutate_json(
     const std::function<void(JsonValue&, const Config&)>& mutate,
     StreamWriter& writer) {
 
+    {
+        std::scoped_lock lk(telemetry_mu_);
+        ++passthrough_requests_;
+    }
+
     HttpHeaders fwd;
     for (const auto& [k, v] : req.headers) {
         if (is_hop_header(k) || iequals_ascii(k, "accept-encoding")) continue;
@@ -1656,6 +1679,11 @@ void GatewayServer::proxy_upstream_passthrough(
     bool strip_content_encoding,
     const std::function<JsonValue(const JsonValue&)>& rewrite_json_payload,
     StreamWriter& writer) {
+
+    {
+        std::scoped_lock lk(telemetry_mu_);
+        ++passthrough_requests_;
+    }
 
     HttpHeaders fwd;
     for (const auto& [k, v] : req.headers) {
