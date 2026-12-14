@@ -6,12 +6,12 @@
 <title>Antigravity Custom Models</title>
 <style>
   :root {
-    --bg: #0f1117;
-    --surface: #171a23;
-    --surface-2: #1f2430;
-    --border: #2c3345;
-    --text: #e6eaf2;
-    --muted: #939db4;
+    --bg: var(--background, #0f1117);
+    --surface: var(--card, #171a23);
+    --surface-2: var(--secondary, #1f2430);
+    --border: var(--border-color, #2c3345);
+    --text: var(--foreground, #e6eaf2);
+    --muted: var(--muted-foreground, #939db4);
     --accent: #5b8cff;
     --accent-hover: #4778f5;
     --ok: #38c172;
@@ -244,11 +244,14 @@ const MODES = ['research','browser','self','swarm','run-workflow','boost','teamw
 let CFG = null;
 let PRESETS = [];
 
-// Works both when hosted directly at /ui (/api/v1/...) and via Antigravity Sidecar (/api/...)
-const API_PREFIX = location.pathname.startsWith('/ui') || location.pathname === '/' ? '/api/v1' : '/api';
+// Works both inside Antigravity Sidecar (window.sidecar.fetch + /api) and standalone browser (/api/v1)
+const IS_SIDECAR = !!(window.sidecar && typeof window.sidecar.fetch === 'function');
+const API_PREFIX = IS_SIDECAR ? '/api' : '/api/v1';
 
-function apiUrl(path) {
-  return API_PREFIX + path;
+function apiFetch(path, opts) {
+  const url = API_PREFIX + path;
+  if (IS_SIDECAR) return window.sidecar.fetch(url, opts);
+  return window.fetch(url, opts);
 }
 
 function toast(msg) {
@@ -371,9 +374,14 @@ function renderProviders() {
         <div class="row" style="margin:0">
           <button onclick="discoverModels(${pi})">Fetch Models</button>
           <button onclick="testProvider(${pi})">Test</button>
-          <button onclick="promptAddModel(${pi})">+ Model</button>
+          <button onclick="toggleInlineAddModel(${pi})">+ Model</button>
           <button class="danger" onclick="CFG.providers.splice(${pi},1);renderProviders();renderSubagents()">Delete</button>
         </div>
+      </div>
+      <div id="add-model-row-${pi}" class="row hidden" style="margin-top:8px">
+        <input type="text" id="add-model-id-${pi}" placeholder="Model ID (e.g. claude-sonnet-4-5)" style="flex:2;min-width:160px" />
+        <input type="text" id="add-model-name-${pi}" placeholder="Display name (optional)" style="flex:1;min-width:120px" />
+        <button class="primary" onclick="commitInlineAddModel(${pi})">Add</button>
       </div>
       <table><thead><tr><th>On</th><th>Model</th><th>Capabilities</th><th>Ctx / Out</th><th></th></tr></thead><tbody>${modelsHtml}</tbody></table>`;
     container.appendChild(div);
@@ -433,18 +441,26 @@ function addProvider() {
   toast('Provider staged — click Save & Apply to persist');
 }
 
-function promptAddModel(pi) {
-  const id = prompt('Enter exact provider model ID (e.g. claude-sonnet-4-5, gpt-5, qwen3-coder):');
-  if (!id || !id.trim()) return;
-  const name = prompt('Display name (optional):', id.trim()) || id.trim();
+function toggleInlineAddModel(pi) {
+  const row = document.getElementById('add-model-row-' + pi);
+  if (row) row.classList.toggle('hidden');
+}
+
+function commitInlineAddModel(pi) {
+  const idEl = document.getElementById('add-model-id-' + pi);
+  const nameEl = document.getElementById('add-model-name-' + pi);
+  const id = (idEl?.value || '').trim();
+  if (!id) { toast('Enter a model ID'); return; }
+  const name = (nameEl?.value || '').trim() || id;
   CFG.providers[pi].models.push({
-    id: id.trim(), name: name.trim(), alias: '', enabled: true, hidden: false,
+    id, name, alias: '', enabled: true, hidden: false,
     reasoning: false, supportsTools: true, supportsImages: true, supportsVideo: false,
     contextWindow: 200000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
     roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
   });
   renderProviders();
   renderSubagents();
+  toast('Model added — click Save & Apply');
 }
 
 function collectFormIntoConfig() {
@@ -466,7 +482,7 @@ function collectFormIntoConfig() {
 
 async function saveConfig() {
   collectFormIntoConfig();
-  const res = await fetch(apiUrl('/config?sync=1'), {
+  const res = await apiFetch(IS_SIDECAR ? '/config' : '/config?sync=1', {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CFG)
   });
   const data = await res.json();
@@ -478,7 +494,7 @@ async function saveConfig() {
 }
 
 async function syncAntigravity() {
-  const res = await fetch(apiUrl('/antigravity/sync'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  const res = await apiFetch('/antigravity/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   const data = await res.json();
   toast(res.ok ? 'Antigravity integration synced' : ('Sync error: ' + (data.error || res.status)));
 }
@@ -486,7 +502,7 @@ async function syncAntigravity() {
 async function testProvider(pi) {
   const p = CFG.providers[pi];
   toast('Testing ' + p.id + '...');
-  const res = await fetch(apiUrl('/providers/test'), {
+  const res = await apiFetch('/providers/test', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providerId: p.id })
   });
   const data = await res.json();
@@ -496,7 +512,7 @@ async function testProvider(pi) {
 async function discoverModels(pi) {
   const p = CFG.providers[pi];
   toast('Fetching models from ' + p.id + '...');
-  const res = await fetch(apiUrl('/providers/models'), {
+  const res = await apiFetch('/providers/models', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providerId: p.id })
   });
   const data = await res.json();
@@ -520,12 +536,12 @@ async function discoverModels(pi) {
 }
 
 async function resetMetrics() {
-  await fetch(apiUrl('/metrics/reset'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  await apiFetch('/metrics/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   refreshOverview();
 }
 
 async function refreshOverview() {
-  const res = await fetch(apiUrl('/overview'));
+  const res = await apiFetch('/overview');
   if (!res.ok) return;
   const ov = await res.json();
   const b = document.getElementById('healthBadge');
@@ -543,7 +559,7 @@ async function refreshOverview() {
 }
 
 async function refreshAll() {
-  const [cfgRes, prRes] = await Promise.all([fetch(apiUrl('/config')), fetch(apiUrl('/presets'))]);
+  const [cfgRes, prRes] = await Promise.all([apiFetch('/config'), apiFetch('/presets')]);
   CFG = await cfgRes.json();
   const prData = await prRes.json();
   PRESETS = prData.presets || [];
