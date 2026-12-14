@@ -219,16 +219,25 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
       </label>
       <label>
         Initial Model ID
-        <input type="text" id="newModelId" placeholder="e.g. deepseek-chat or claude-sonnet-4-5" />
+        <input type="text" id="newModelId" placeholder="e.g. deepseek-flash or claude-sonnet-4-5" onchange="autofillModelLimits()" />
       </label>
       <label>
         Display Name
         <input type="text" id="newModelName" placeholder="Optional label in picker" />
       </label>
+      <label>
+        Context Window (tokens)
+        <input type="number" id="newModelCtx" min="1024" step="1024" value="200000" />
+      </label>
+      <label>
+        Max Output Tokens
+        <input type="number" id="newModelMaxOut" min="256" step="1024" value="16384" />
+      </label>
     </div>
     <div class="row">
       <label class="inline"><input type="checkbox" id="newModelReasoning" /> Reasoning / Thinking</label>
       <label class="inline"><input type="checkbox" id="newModelImages" /> Vision (Images)</label>
+      <label class="inline"><input type="checkbox" id="newProvPreserveReasoning" /> Preserve <code>reasoning_content</code></label>
       <button type="button" id="addProviderBtn" class="primary" onclick="addProvider()">+ Add Provider &amp; Model</button>
     </div>
   </div>
@@ -451,6 +460,62 @@ function renderSubagents() {
   }
 }
 
+function formatTokens(n) {
+  const v = Number(n) || 0;
+  if (v <= 0) return '-';
+  if (v >= 1000000 && (v % 1000000 === 0 || v === 1048576)) return (v === 1048576 ? '1M' : (v / 1000000) + 'M');
+  if (v >= 1000000) return (v / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (v >= 1024 && v % 1024 === 0) return (v / 1024) + 'k';
+  if (v >= 1000) return Math.round(v / 1000) + 'k';
+  return String(v);
+}
+
+function isDeepSeekTarget(provId, baseUrl, modelId) {
+  const id = (provId || '').toLowerCase();
+  const url = (baseUrl || '').toLowerCase();
+  const mid = (modelId || '').toLowerCase();
+  return url.includes('deepseek.com') || id === 'deepseek' || id.startsWith('deepseek-') || mid.startsWith('deepseek-');
+}
+
+function knownModelSpec(provId, baseUrl, modelId) {
+  const mid = (modelId || '').toLowerCase().trim();
+  if (isDeepSeekTarget(provId, baseUrl, mid)) {
+    const isPro = mid.includes('v4-pro') || mid === 'deepseek-reasoner';
+    return {
+      contextWindow: 1000000,
+      maxOutputTokens: 393216,
+      defaultMaxOutput: 65536,
+      reasoning: true,
+      supportsImages: !isPro,
+      preserveReasoning: true,
+      thinking: { mode: 'enabled', defaultLevel: 'high', efforts: ['low', 'high', 'max'], budgetTokens: 0 }
+    };
+  }
+  if (mid.startsWith('claude-')) {
+    return {
+      contextWindow: 200000,
+      maxOutputTokens: 64000,
+      defaultMaxOutput: 16384,
+      reasoning: true,
+      supportsImages: true,
+      preserveReasoning: false,
+      thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low', 'medium', 'high'], budgetTokens: 0 }
+    };
+  }
+  if (mid.startsWith('gpt-5') || mid.startsWith('o3') || mid.startsWith('o4')) {
+    return {
+      contextWindow: 400000,
+      maxOutputTokens: 128000,
+      defaultMaxOutput: 16384,
+      reasoning: true,
+      supportsImages: true,
+      preserveReasoning: false,
+      thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low', 'medium', 'high'], budgetTokens: 0 }
+    };
+  }
+  return null;
+}
+
 function renderProviders() {
   const container = document.getElementById('providersList');
   container.innerHTML = '';
@@ -465,8 +530,23 @@ function renderProviders() {
           <td><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="toggleModelEnabled(${pi},${mi},this.checked)" /></td>
           <td><strong>${esc(m.name || m.id)}</strong><br><span class="muted">${esc(p.id)}/${esc(m.id)}</span></td>
           <td>${m.reasoning ? 'Thinking' : 'Standard'}${m.supportsImages ? ' &middot; Vision' : ''}</td>
-          <td>${Math.round((m.contextWindow||200000)/1000)}k / ${Math.round((m.maxOutputTokens||16384)/1000)}k</td>
-          <td><button type="button" class="danger" onclick="removeModel(${pi},${mi})">Remove</button></td>
+          <td>${esc(formatTokens(m.contextWindow || 200000))} / ${esc(formatTokens(m.maxOutputTokens || 16384))}</td>
+          <td style="white-space:nowrap">
+            <button type="button" onclick="toggleEditModel(${pi},${mi})">Edit</button>
+            <button type="button" class="danger" onclick="removeModel(${pi},${mi})">Remove</button>
+          </td>
+        </tr>
+        <tr id="edit-model-row-${pi}-${mi}" class="hidden">
+          <td colspan="5">
+            <div class="row" style="margin:4px 0">
+              <label style="flex:1;min-width:120px">Context Window<input type="number" id="edit-ctx-${pi}-${mi}" min="1024" step="1024" value="${Number(m.contextWindow || 200000)}" /></label>
+              <label style="flex:1;min-width:120px">Max Output<input type="number" id="edit-maxout-${pi}-${mi}" min="256" step="1024" value="${Number(m.maxOutputTokens || 16384)}" /></label>
+              <label style="flex:1;min-width:120px">Default Output<input type="number" id="edit-defout-${pi}-${mi}" min="256" step="1024" value="${Number(m.defaultMaxOutput || 16384)}" /></label>
+              <label class="inline"><input type="checkbox" id="edit-reason-${pi}-${mi}" ${m.reasoning ? 'checked' : ''} /> Thinking</label>
+              <label class="inline"><input type="checkbox" id="edit-img-${pi}-${mi}" ${m.supportsImages ? 'checked' : ''} /> Vision</label>
+              <button type="button" class="primary" onclick="commitEditModel(${pi},${mi})">Save</button>
+            </div>
+          </td>
         </tr>`).join('');
       const keyStatus = p.apiKeyEnv ? `env:${p.apiKeyEnv}` : (p.apiKey ? 'key saved' : 'no key');
       div.innerHTML = `
@@ -477,6 +557,7 @@ function renderProviders() {
               <strong>${esc(p.name || p.id)}</strong>
               <span class="badge">${esc(p.api)}</span>
               <span class="badge">${esc(keyStatus)}</span>
+              ${p.preserveReasoning ? '<span class="badge ok">reasoning_content</span>' : ''}
               <span class="muted">${esc(p.baseUrl)}</span>
             </label>
           </div>
@@ -488,11 +569,11 @@ function renderProviders() {
           </div>
         </div>
         <div id="add-model-row-${pi}" class="row hidden" style="margin-top:8px">
-          <input type="text" id="add-model-id-${pi}" placeholder="Model ID (e.g. deepseek-reasoner)" style="flex:2;min-width:160px" />
+          <input type="text" id="add-model-id-${pi}" placeholder="Model ID (e.g. deepseek-v4-pro)" style="flex:2;min-width:160px" />
           <input type="text" id="add-model-name-${pi}" placeholder="Display name (optional)" style="flex:1;min-width:120px" />
           <button type="button" class="primary" onclick="commitInlineAddModel(${pi})">Add</button>
         </div>
-        <table><thead><tr><th>On</th><th>Model</th><th>Capabilities</th><th>Ctx / Out</th><th></th></tr></thead><tbody>${modelsHtml || '<tr><td colspan="5" class="muted">No models yet &mdash; click "+ Model" or "Fetch Models".</td></tr>'}</tbody></table>`;
+        <table><thead><tr><th>On</th><th>Model</th><th>Capabilities</th><th>Ctx / Max Out</th><th></th></tr></thead><tbody>${modelsHtml || '<tr><td colspan="5" class="muted">No models yet &mdash; click "+ Model" or "Fetch Models".</td></tr>'}</tbody></table>`;
       container.appendChild(div);
     });
   }
@@ -500,6 +581,29 @@ function renderProviders() {
   document.getElementById('unlockOrchestrator').checked = !!CFG.antigravity.unlockOrchestrator;
   document.getElementById('promptCacheControl').checked = CFG.routing.promptCacheControl !== false;
   document.getElementById('fallbackEnabled').checked = CFG.routing.fallbackEnabled !== false;
+}
+
+function toggleEditModel(pi, mi) {
+  const row = document.getElementById(`edit-model-row-${pi}-${mi}`);
+  if (row) row.classList.toggle('hidden');
+}
+
+async function commitEditModel(pi, mi) {
+  const prev = JSON.parse(JSON.stringify(CFG));
+  const m = CFG.providers[pi].models[mi];
+  const ctx = parseInt(document.getElementById(`edit-ctx-${pi}-${mi}`).value, 10);
+  const maxOut = parseInt(document.getElementById(`edit-maxout-${pi}-${mi}`).value, 10);
+  const defOut = parseInt(document.getElementById(`edit-defout-${pi}-${mi}`).value, 10);
+  if (ctx > 0) m.contextWindow = ctx;
+  if (maxOut > 0) m.maxOutputTokens = maxOut;
+  if (defOut > 0) m.defaultMaxOutput = Math.min(defOut, m.maxOutputTokens || defOut);
+  m.reasoning = document.getElementById(`edit-reason-${pi}-${mi}`).checked;
+  m.supportsImages = document.getElementById(`edit-img-${pi}-${mi}`).checked;
+  renderProviders();
+  renderSubagents();
+  if (!(await saveConfig(`Updated "${m.id}" limits & saved`))) {
+    CFG = prev; renderProviders(); renderSubagents();
+  }
 }
 
 function toggleProviderEnabled(pi, val) {
@@ -543,6 +647,25 @@ function applyPreset() {
   document.getElementById('newProvUrl').value = pr.baseUrl;
   document.getElementById('newProvKeyEnv').value = pr.apiKeyEnv || '';
   document.getElementById('newModelId').value = pr.defaultModel || '';
+  if (pr.contextWindow) document.getElementById('newModelCtx').value = pr.contextWindow;
+  if (pr.maxOutputTokens) document.getElementById('newModelMaxOut').value = pr.maxOutputTokens;
+  document.getElementById('newModelReasoning').checked = !!pr.reasoning;
+  document.getElementById('newModelImages').checked = !!pr.supportsImages;
+  document.getElementById('newProvPreserveReasoning').checked = !!pr.preserveReasoning;
+}
+
+function autofillModelLimits() {
+  const spec = knownModelSpec(
+    document.getElementById('newProvId').value,
+    document.getElementById('newProvUrl').value,
+    document.getElementById('newModelId').value
+  );
+  if (!spec) return;
+  document.getElementById('newModelCtx').value = spec.contextWindow;
+  document.getElementById('newModelMaxOut').value = spec.maxOutputTokens;
+  document.getElementById('newModelReasoning').checked = spec.reasoning;
+  document.getElementById('newModelImages').checked = spec.supportsImages;
+  document.getElementById('newProvPreserveReasoning').checked = spec.preserveReasoning;
 }
 
 async function addProvider() {
@@ -568,6 +691,13 @@ async function addProvider() {
     }
     btn.disabled = true;
     const prev = JSON.parse(JSON.stringify(CFG));
+    const spec = knownModelSpec(id, baseUrl, modelId);
+    const ctxInput = parseInt(document.getElementById('newModelCtx').value, 10);
+    const maxOutInput = parseInt(document.getElementById('newModelMaxOut').value, 10);
+    const ctx = (ctxInput > 0 && !(ctxInput === 200000 && spec)) ? ctxInput : (spec ? spec.contextWindow : 200000);
+    const maxOut = (maxOutInput > 0 && !(maxOutInput === 16384 && spec)) ? maxOutInput : (spec ? spec.maxOutputTokens : 16384);
+    const defOut = spec ? Math.min(spec.defaultMaxOutput, maxOut) : Math.min(16384, maxOut);
+    const preserveReasoning = document.getElementById('newProvPreserveReasoning').checked || !!(spec && spec.preserveReasoning);
     const models = [];
     if (modelId) {
       models.push({
@@ -575,14 +705,15 @@ async function addProvider() {
         reasoning: document.getElementById('newModelReasoning').checked,
         supportsTools: true,
         supportsImages: document.getElementById('newModelImages').checked,
-        supportsVideo: false, contextWindow: 200000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
-        roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
+        supportsVideo: false, contextWindow: ctx, maxOutputTokens: maxOut, defaultMaxOutput: defOut,
+        roles: [], thinking: spec ? spec.thinking : { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
       });
     }
     const existing = CFG.providers.find(p => p.id === id);
     if (existing) {
       existing.api = api;
       existing.baseUrl = baseUrl;
+      existing.preserveReasoning = preserveReasoning;
       if (apiKey) existing.apiKey = apiKey;
       if (apiKeyEnv || !apiKey) existing.apiKeyEnv = apiKeyEnv;
       if (models.length) {
@@ -593,7 +724,7 @@ async function addProvider() {
     } else {
       CFG.providers.push({
         id, name: id, api, baseUrl, apiKey, apiKeyEnv, enabled: true,
-        preserveReasoning: false, customHeaders: {}, models
+        preserveReasoning, customHeaders: {}, models
       });
     }
     renderProviders();
@@ -629,11 +760,19 @@ async function commitInlineAddModel(pi) {
     if (!id) { toast('Enter a model ID'); return; }
     const name = (nameEl?.value || '').trim() || id;
     const prev = JSON.parse(JSON.stringify(CFG));
-    CFG.providers[pi].models.push({
+    const prov = CFG.providers[pi];
+    const spec = knownModelSpec(prov.id, prov.baseUrl, id);
+    prov.models.push({
       id, name, alias: '', enabled: true, hidden: false,
-      reasoning: false, supportsTools: true, supportsImages: true, supportsVideo: false,
-      contextWindow: 200000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
-      roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
+      reasoning: spec ? spec.reasoning : false,
+      supportsTools: true,
+      supportsImages: spec ? spec.supportsImages : true,
+      supportsVideo: false,
+      contextWindow: spec ? spec.contextWindow : 200000,
+      maxOutputTokens: spec ? spec.maxOutputTokens : 16384,
+      defaultMaxOutput: spec ? spec.defaultMaxOutput : 16384,
+      roles: [],
+      thinking: spec ? spec.thinking : { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
     });
     renderProviders();
     renderSubagents();
@@ -737,11 +876,18 @@ async function discoverModels(pi) {
     let added = 0;
     for (const mid of data.models.slice(0, 30)) {
       if (!existing.has(mid)) {
+        const spec = knownModelSpec(p.id, p.baseUrl, mid);
         p.models.push({
-          id: mid, name: mid, alias: '', enabled: true, hidden: false, reasoning: false,
-          supportsTools: true, supportsImages: false, supportsVideo: false,
-          contextWindow: 128000, maxOutputTokens: 16384, defaultMaxOutput: 16384,
-          roles: [], thinking: { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
+          id: mid, name: mid, alias: '', enabled: true, hidden: false,
+          reasoning: spec ? spec.reasoning : false,
+          supportsTools: true,
+          supportsImages: spec ? spec.supportsImages : false,
+          supportsVideo: false,
+          contextWindow: spec ? spec.contextWindow : 128000,
+          maxOutputTokens: spec ? spec.maxOutputTokens : 16384,
+          defaultMaxOutput: spec ? spec.defaultMaxOutput : 16384,
+          roles: [],
+          thinking: spec ? spec.thinking : { mode: 'anthropic-adaptive', defaultLevel: 'high', efforts: ['low','medium','high'], budgetTokens: 0 }
         });
         added++;
       }

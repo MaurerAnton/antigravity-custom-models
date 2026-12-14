@@ -173,4 +173,77 @@ AGYCM_TEST(openai_responses_request_and_stream) {
     REQUIRE_EQ(tr.usage().output_tokens, 5);
 }
 
+AGYCM_TEST(deepseek_docs_limits_thinking_and_reasoning_content) {
+    ProviderConfig prov;
+    prov.id = "deepseek";
+    prov.api = ApiDialect::OpenAIChat;
+    prov.base_url = "https://api.deepseek.com";
+    REQUIRE(prov.is_deepseek());
+
+    ModelConfig flash;
+    flash.id = "deepseek-flash";
+    apply_known_model_defaults(prov, flash);
+    REQUIRE_EQ(flash.context_window, 1000000);
+    REQUIRE_EQ(flash.max_output_tokens, 393216);
+    REQUIRE_EQ(flash.default_max_output, 65536);
+    REQUIRE(flash.reasoning);
+    REQUIRE(flash.supports_images);
+
+    ModelConfig pro;
+    pro.id = "deepseek-v4-pro";
+    apply_known_model_defaults(prov, pro);
+    REQUIRE_EQ(pro.context_window, 1000000);
+    REQUIRE_EQ(pro.max_output_tokens, 393216);
+    REQUIRE(!pro.supports_images);
+
+    // 1. OpenAI Chat format: max_tokens=65536 (high), 131072 (max), thinking.type=enabled, reasoning_content preserved
+    TranslateOptions opts;
+    opts.provider = prov;
+    opts.model = flash;
+    opts.stream = true;
+    opts.effort_override = "max";
+
+    auto req_oai = gemini_to_openai_chat(sample_gemini_req(), opts);
+    REQUIRE(req_oai.has_value());
+    REQUIRE(!req_oai->contains("max_completion_tokens"));
+    REQUIRE_EQ((*req_oai)["max_tokens"].as_int(), 131072);
+    REQUIRE_EQ((*req_oai)["thinking"]["type"].as_string(), "enabled");
+    REQUIRE_EQ((*req_oai)["reasoning_effort"].as_string(), "max");
+    bool saw_assistant_rc = false;
+    for (const auto& m : (*req_oai)["messages"].as_array()) {
+        if (m["role"].as_string() == "assistant") {
+            REQUIRE(m.contains("reasoning_content"));
+            REQUIRE_EQ(m["reasoning_content"].as_string(), "Thinking about reading...");
+            saw_assistant_rc = true;
+        }
+    }
+    REQUIRE(saw_assistant_rc);
+
+    // Non-thinking mode disables thinking explicitly and defaults to 8K max_tokens
+    opts.effort_override = "off";
+    auto req_off = gemini_to_openai_chat(sample_gemini_req(), opts);
+    REQUIRE(req_off.has_value());
+    REQUIRE_EQ((*req_off)["thinking"]["type"].as_string(), "disabled");
+    REQUIRE_EQ((*req_off)["max_tokens"].as_int(), 8192);
+
+    // 2. Anthropic Messages format: thinking.type=enabled + output_config.effort=max
+    opts.provider.api = ApiDialect::AnthropicMessages;
+    opts.provider.base_url = "https://api.deepseek.com/anthropic";
+    opts.effort_override = "max";
+    auto req_anth = gemini_to_anthropic(sample_gemini_req(), opts);
+    REQUIRE(req_anth.has_value());
+    REQUIRE_EQ((*req_anth)["thinking"]["type"].as_string(), "enabled");
+    REQUIRE(!(*req_anth)["thinking"].contains("budget_tokens"));
+    REQUIRE_EQ((*req_anth)["output_config"]["effort"].as_string(), "max");
+    REQUIRE_EQ((*req_anth)["max_tokens"].as_int(), 131072);
+
+    // 3. Responses API format: reasoning.effort=max + output_config.effort=max
+    opts.provider.api = ApiDialect::OpenAIResponses;
+    opts.provider.base_url = "https://api.deepseek.com";
+    auto req_resp = gemini_to_openai_responses(sample_gemini_req(), opts);
+    REQUIRE(req_resp.has_value());
+    REQUIRE_EQ((*req_resp)["reasoning"]["effort"].as_string(), "max");
+    REQUIRE_EQ((*req_resp)["output_config"]["effort"].as_string(), "max");
+}
+
 int main() { return agycm::test::run_all(); }

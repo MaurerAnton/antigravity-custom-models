@@ -160,6 +160,10 @@ int main(int argc, char** argv) {
         agycm::ProviderConfig prov;
         agycm::ModelConfig model;
         bool do_sync = false;
+        bool explicit_ctx = false;
+        bool explicit_max_out = false;
+        bool explicit_reasoning = false;
+        bool explicit_images = false;
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "--id" && i + 1 < args.size()) prov.id = std::string(args[++i]);
             else if (args[i] == "--name" && i + 1 < args.size()) model.name = std::string(args[++i]);
@@ -169,11 +173,22 @@ int main(int argc, char** argv) {
             else if (args[i] == "--api-key-env" && i + 1 < args.size()) prov.api_key_env = std::string(args[++i]);
             else if (args[i] == "--model" && i + 1 < args.size()) model.id = std::string(args[++i]);
             else if (args[i] == "--alias" && i + 1 < args.size()) model.alias = std::string(args[++i]);
-            else if (args[i] == "--reasoning") {
+            else if (args[i] == "--context" && i + 1 < args.size()) {
+                model.context_window = std::stoi(std::string(args[++i]));
+                explicit_ctx = true;
+            } else if (args[i] == "--max-output" && i + 1 < args.size()) {
+                model.max_output_tokens = std::stoi(std::string(args[++i]));
+                model.default_max_output = std::min(model.max_output_tokens, 65536);
+                explicit_max_out = true;
+            } else if (args[i] == "--preserve-reasoning") {
+                prov.preserve_reasoning = true;
+            } else if (args[i] == "--reasoning") {
                 model.reasoning = true;
                 model.thinking.efforts = {"low", "medium", "high"};
+                explicit_reasoning = true;
             } else if (args[i] == "--images") {
                 model.supports_images = true;
+                explicit_images = true;
             } else if (args[i] == "--sync") {
                 do_sync = true;
             }
@@ -183,8 +198,21 @@ int main(int argc, char** argv) {
             return 1;
         }
         prov.name = prov.id;
+        if (prov.is_deepseek()) prov.preserve_reasoning = true;
         if (!model.id.empty()) {
             if (model.name.empty()) model.name = model.id;
+            agycm::ModelConfig defaults = model;
+            agycm::apply_known_model_defaults(prov, defaults);
+            if (!explicit_ctx) model.context_window = defaults.context_window;
+            if (!explicit_max_out) {
+                model.max_output_tokens = defaults.max_output_tokens;
+                model.default_max_output = defaults.default_max_output;
+            }
+            if (!explicit_reasoning) {
+                model.reasoning = defaults.reasoning;
+                model.thinking = defaults.thinking;
+            }
+            if (!explicit_images) model.supports_images = defaults.supports_images;
             prov.models.push_back(model);
         }
 

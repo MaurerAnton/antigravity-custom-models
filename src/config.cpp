@@ -64,6 +64,15 @@ bool ProviderConfig::is_official_openai() const {
     return u && iequals_ascii(u->host, "api.openai.com");
 }
 
+bool ProviderConfig::is_deepseek() const {
+    if (auto u = parse_url(base_url); u) {
+        std::string h = to_lower_ascii(u->host);
+        if (h == "api.deepseek.com" || h.ends_with(".deepseek.com")) return true;
+    }
+    std::string pid = to_lower_ascii(id);
+    return pid == "deepseek" || pid.starts_with("deepseek-") || pid.starts_with("deepseek_");
+}
+
 std::string Config::endpoint_base() const {
     std::string h = trim_ascii(server.host);
     if (h.empty()) h = std::string(kDefaultListenHost);
@@ -76,25 +85,47 @@ std::string Config::endpoint_base() const {
 
 std::vector<ProviderPreset> builtin_presets() {
     return {
-        {"openai", "OpenAI (Chat Completions)", ApiDialect::OpenAIChat, "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-5", true},
-        {"openai-responses", "OpenAI (Responses API)", ApiDialect::OpenAIResponses, "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-5", true},
-        {"anthropic", "Anthropic (Messages API)", ApiDialect::AnthropicMessages, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-sonnet-4-5", true},
-        {"openrouter", "OpenRouter", ApiDialect::OpenAIChat, "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4.5", true},
-        {"deepseek", "DeepSeek (OpenAI-compatible)", ApiDialect::OpenAIChat, "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-chat", true},
-        {"deepseek-anthropic", "DeepSeek (Anthropic Messages)", ApiDialect::AnthropicMessages, "https://api.deepseek.com/anthropic/v1", "DEEPSEEK_API_KEY", "deepseek-reasoner", true},
-        {"groq", "Groq", ApiDialect::OpenAIChat, "https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.3-70b-versatile", true},
-        {"together", "Together AI", ApiDialect::OpenAIChat, "https://api.together.xyz/v1", "TOGETHER_API_KEY", "", true},
-        {"fireworks", "Fireworks AI", ApiDialect::OpenAIChat, "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", "", true},
-        {"mistral", "Mistral / Codestral", ApiDialect::OpenAIChat, "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "codestral-latest", true},
-        {"xai", "xAI (Grok)", ApiDialect::OpenAIChat, "https://api.x.ai/v1", "XAI_API_KEY", "grok-3", true},
-        {"qwen", "Qwen / DashScope", ApiDialect::OpenAIChat, "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "qwen3-coder-plus", true},
-        {"ollama", "Ollama (Local)", ApiDialect::OpenAIChat, "http://127.0.0.1:11434/v1", "", "qwen3-coder", false},
-        {"lmstudio", "LM Studio (Local)", ApiDialect::OpenAIChat, "http://127.0.0.1:1234/v1", "", "", false},
-        {"vllm", "vLLM (Local)", ApiDialect::OpenAIChat, "http://127.0.0.1:8000/v1", "", "", false},
-        {"llamacpp", "llama.cpp Server (Local)", ApiDialect::OpenAIChat, "http://127.0.0.1:8080/v1", "", "", false},
-        {"custom-openai", "Custom OpenAI-Compatible", ApiDialect::OpenAIChat, "", "", "", false},
-        {"custom-anthropic", "Custom Anthropic-Compatible", ApiDialect::AnthropicMessages, "", "", "", false},
+        {"openai", "OpenAI (Chat Completions)", ApiDialect::OpenAIChat, "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-5", true, 400000, 128000, 16384, true, true, false, {"low", "medium", "high"}},
+        {"openai-responses", "OpenAI (Responses API)", ApiDialect::OpenAIResponses, "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-5", true, 400000, 128000, 16384, true, true, false, {"low", "medium", "high"}},
+        {"anthropic", "Anthropic (Messages API)", ApiDialect::AnthropicMessages, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-sonnet-4-5", true, 200000, 64000, 16384, true, true, false, {"low", "medium", "high"}},
+        {"openrouter", "OpenRouter", ApiDialect::OpenAIChat, "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4.5", true, 200000, 64000, 16384, true, true, false, {"low", "medium", "high"}},
+        {"deepseek", "DeepSeek (OpenAI-compatible)", ApiDialect::OpenAIChat, "https://api.deepseek.com", "DEEPSEEK_API_KEY", "deepseek-flash", true, 1000000, 393216, 65536, true, true, true, {"low", "high", "max"}},
+        {"deepseek-anthropic", "DeepSeek (Anthropic Messages)", ApiDialect::AnthropicMessages, "https://api.deepseek.com/anthropic", "DEEPSEEK_API_KEY", "deepseek-flash", true, 1000000, 393216, 65536, true, true, true, {"low", "high", "max"}},
+        {"deepseek-responses", "DeepSeek (Responses API)", ApiDialect::OpenAIResponses, "https://api.deepseek.com", "DEEPSEEK_API_KEY", "deepseek-flash", true, 1000000, 393216, 65536, true, true, true, {"low", "high", "max"}},
+        {"groq", "Groq", ApiDialect::OpenAIChat, "https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.3-70b-versatile", true, 131072, 32768, 8192, false, false, false, {}},
+        {"together", "Together AI", ApiDialect::OpenAIChat, "https://api.together.xyz/v1", "TOGETHER_API_KEY", "", true, 131072, 16384, 8192, false, false, false, {}},
+        {"fireworks", "Fireworks AI", ApiDialect::OpenAIChat, "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", "", true, 131072, 16384, 8192, false, false, false, {}},
+        {"mistral", "Mistral / Codestral", ApiDialect::OpenAIChat, "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "codestral-latest", true, 256000, 32768, 8192, false, false, false, {}},
+        {"xai", "xAI (Grok)", ApiDialect::OpenAIChat, "https://api.x.ai/v1", "XAI_API_KEY", "grok-3", true, 256000, 65536, 16384, true, true, false, {"low", "high"}},
+        {"qwen", "Qwen / DashScope", ApiDialect::OpenAIChat, "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "qwen3-coder-plus", true, 262144, 65536, 16384, true, false, false, {"low", "medium", "high"}},
+        {"ollama", "Ollama (Local)", ApiDialect::OpenAIChat, "http://127.0.0.1:11434/v1", "", "qwen3-coder", false, 131072, 16384, 8192, false, false, false, {}},
+        {"lmstudio", "LM Studio (Local)", ApiDialect::OpenAIChat, "http://127.0.0.1:1234/v1", "", "", false, 131072, 16384, 8192, false, false, false, {}},
+        {"vllm", "vLLM (Local)", ApiDialect::OpenAIChat, "http://127.0.0.1:8000/v1", "", "", false, 131072, 16384, 8192, false, false, false, {}},
+        {"llamacpp", "llama.cpp Server (Local)", ApiDialect::OpenAIChat, "http://127.0.0.1:8080/v1", "", "", false, 131072, 16384, 8192, false, false, false, {}},
+        {"custom-openai", "Custom OpenAI-Compatible", ApiDialect::OpenAIChat, "", "", "", false, 200000, 16384, 16384, false, false, false, {}},
+        {"custom-anthropic", "Custom Anthropic-Compatible", ApiDialect::AnthropicMessages, "", "", "", false, 200000, 16384, 16384, false, false, false, {}},
     };
+}
+
+void apply_known_model_defaults(const ProviderConfig& provider, ModelConfig& model) {
+    std::string mid = to_lower_ascii(trim_ascii(model.id));
+    if (provider.is_deepseek() || mid.starts_with("deepseek-")) {
+        // Per https://api-docs.deepseek.com/quick_start/pricing & create-chat-completion:
+        // deepseek-flash (DeepSeek-V4.1-Flash-1214) and deepseek-v4-pro (DeepSeek-V4-Pro-0813)
+        // both have 1M context length and 384K (393216) max output tokens (64K default in thinking mode).
+        model.context_window = 1000000;
+        model.max_output_tokens = 393216;
+        model.default_max_output = 65536;
+        model.reasoning = true;
+        model.thinking.mode = "enabled";
+        model.thinking.default_level = "high";
+        model.thinking.efforts = {"low", "high", "max"};
+        if (mid.find("v4-pro") != std::string::npos || mid == "deepseek-reasoner") {
+            model.supports_images = false;
+        } else {
+            model.supports_images = true;
+        }
+    }
 }
 
 std::filesystem::path default_config_dir() {

@@ -76,6 +76,7 @@ struct ProviderConfig {
     [[nodiscard]] std::string resolved_api_key() const;
     [[nodiscard]] bool is_official_anthropic() const;
     [[nodiscard]] bool is_official_openai() const;
+    [[nodiscard]] bool is_deepseek() const;
 };
 
 struct SubagentRouteEntry {
@@ -146,9 +147,17 @@ struct ProviderPreset {
     std::string api_key_env;
     std::string default_model;
     bool requires_key = true;
+    int context_window = 200000;
+    int max_output_tokens = 16384;
+    int default_max_output = 16384;
+    bool reasoning = false;
+    bool supports_images = false;
+    bool preserve_reasoning = false;
+    std::vector<std::string> efforts;
 };
 
 [[nodiscard]] std::vector<ProviderPreset> builtin_presets();
+void apply_known_model_defaults(const ProviderConfig& provider, ModelConfig& model);
 [[nodiscard]] std::filesystem::path default_config_dir();
 [[nodiscard]] std::filesystem::path default_config_path();
 [[nodiscard]] std::expected<void, std::string> validate_config(const Config& cfg);

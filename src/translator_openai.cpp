@@ -256,9 +256,25 @@ JsonValue normalize_json_schema(const JsonValue& schema) {
 
 int resolve_max_output_tokens(const JsonValue& gemini_req, const TranslateOptions& opts) {
     int max_out = opts.model.default_max_output > 0 ? opts.model.default_max_output : 16384;
+    bool explicit_req_max = false;
     if (const auto* gc = gemini_req.find("generationConfig"); gc && gc->is_object()) {
         if (const auto* m = gc->find("maxOutputTokens"); m && m->is_number() && m->as_int() > 0) {
             max_out = static_cast<int>(m->as_int());
+            explicit_req_max = true;
+        }
+    }
+    // DeepSeek default output rules (https://api-docs.deepseek.com/api/create-chat-completion):
+    // 8K in non-thinking mode, 64K in thinking mode, 128K when reasoning_effort == max; hard cap 384K (393216).
+    if (!explicit_req_max && opts.provider.is_deepseek()) {
+        std::string eff = resolve_effective_effort(gemini_req, opts);
+        bool thinking_on = opts.model.reasoning && !iequals_ascii(opts.model.thinking.mode, "off") &&
+                           eff != "off" && eff != "none";
+        if (!thinking_on) {
+            max_out = std::min(max_out, 8192);
+        } else if (eff == "max" || eff == "ultra") {
+            max_out = std::max(max_out, 131072);
+        } else {
+            max_out = std::max(max_out, 65536);
         }
     }
     if (opts.model.max_output_tokens > 0 && max_out > opts.model.max_output_tokens) {
@@ -322,16 +338,35 @@ std::string resolve_effective_effort(const JsonValue& gemini_req, const Translat
     return "high";
 }
 
+std::string map_deepseek_effort(std::string_view eff) {
+    std::string e = to_lower_ascii(trim_ascii(eff));
+    if (e == "minimal" || e == "low") return "low";
+    if (e == "max" || e == "ultra") return "max";
+    return "high";
+}
+
 // --- OpenAI Chat Completions ---
 
 std::expected<JsonValue, std::string> gemini_to_openai_chat(
     const JsonValue& gemini_req, const TranslateOptions& opts) {
     if (!gemini_req.is_object()) return std::unexpected("empty gemini request");
 
+    const bool is_deepseek = opts.provider.is_deepseek();
+    const bool preserve_rc = opts.provider.preserve_reasoning || is_deepseek;
+    const std::string eff_raw = resolve_effective_effort(gemini_req, opts);
+    const bool thinking_enabled = opts.model.reasoning &&
+                                  !iequals_ascii(opts.model.thinking.mode, "off") &&
+                                  eff_raw != "off" && eff_raw != "none";
+
     JsonValue out = JsonValue::object();
     out.set("model", opts.model.id);
     out.set("stream", opts.stream);
-    out.set("max_completion_tokens", resolve_max_output_tokens(gemini_req, opts));
+    // DeepSeek Chat Completions specifies `max_tokens` (1..393216); OpenAI official uses `max_completion_tokens`.
+    if (is_deepseek) {
+        out.set("max_tokens", resolve_max_output_tokens(gemini_req, opts));
+    } else {
+        out.set("max_completion_tokens", resolve_max_output_tokens(gemini_req, opts));
+    }
     if (opts.stream) {
         out.set("stream_options", JsonValue::object({{"include_usage", true}}));
     }
@@ -446,7 +481,7 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
                 if (!p.is_object()) continue;
 
                 if (p.find("thought") && p.find("thought")->as_bool()) {
-                    if (role == "assistant" && opts.provider.preserve_reasoning) {
+                    if (role == "assistant" && preserve_rc) {
                         if (const auto* t = p.find("text"); t && t->is_string()) {
                             assistant_reasoning += t->as_string_view();
                         }
@@ -550,7 +585,12 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
                     JsonValue msg = JsonValue::object({{"role", "assistant"}});
                     if (!assistant_text.empty()) msg.set("content", std::move(assistant_text));
                     else msg.set("content", nullptr);
-                    if (!assistant_reasoning.empty()) msg.set("reasoning_content", std::move(assistant_reasoning));
+                    // DeepSeek requires `reasoning_content` on ALL assistant turns when `tools` is present in thinking mode.
+                    if (!assistant_reasoning.empty()) {
+                        msg.set("reasoning_content", std::move(assistant_reasoning));
+                    } else if (is_deepseek && thinking_enabled && out.contains("tools")) {
+                        msg.set("reasoning_content", "");
+                    }
                     if (!tool_calls.empty()) msg.set("tool_calls", std::move(tool_calls));
                     messages.push_back(std::move(msg));
                 }
@@ -600,8 +640,15 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
         }
     }
 
-    if (opts.model.reasoning) {
-        std::string eff = resolve_effective_effort(gemini_req, opts);
+    if (is_deepseek) {
+        if (thinking_enabled) {
+            out.set("thinking", JsonValue::object({{"type", "enabled"}}));
+            out.set("reasoning_effort", map_deepseek_effort(eff_raw));
+        } else {
+            out.set("thinking", JsonValue::object({{"type", "disabled"}}));
+        }
+    } else if (opts.model.reasoning) {
+        std::string eff = eff_raw;
         if (!eff.empty() && eff != "off" && eff != "none") {
             if (eff == "minimal") eff = "low";
             else if (eff == "xhigh" || eff == "max" || eff == "ultra") eff = "high";
@@ -944,7 +991,18 @@ std::expected<JsonValue, std::string> gemini_to_openai_responses(
     }
     out.set("input", std::move(input));
 
-    if (opts.model.reasoning) {
+    if (opts.provider.is_deepseek()) {
+        std::string eff = resolve_effective_effort(gemini_req, opts);
+        bool on = opts.model.reasoning && !iequals_ascii(opts.model.thinking.mode, "off") &&
+                  eff != "off" && eff != "none";
+        if (!on) {
+            out.set("reasoning", JsonValue::object({{"effort", "none"}}));
+        } else {
+            std::string mapped = map_deepseek_effort(eff);
+            out.set("reasoning", JsonValue::object({{"effort", mapped}}));
+            out.set("output_config", JsonValue::object({{"effort", mapped}}));
+        }
+    } else if (opts.model.reasoning) {
         std::string eff = resolve_effective_effort(gemini_req, opts);
         if (!eff.empty()) {
             if (eff == "off") eff = "none";

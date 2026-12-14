@@ -912,6 +912,8 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
     if (api_path == "/api/v1/presets" && req.method == "GET") {
         JsonArray arr;
         for (const auto& pr : builtin_presets()) {
+            JsonArray effs;
+            for (const auto& e : pr.efforts) effs.emplace_back(e);
             arr.push_back(JsonValue::object({
                 {"id", pr.id},
                 {"name", pr.name},
@@ -920,6 +922,13 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
                 {"apiKeyEnv", pr.api_key_env},
                 {"defaultModel", pr.default_model},
                 {"requiresKey", pr.requires_key},
+                {"contextWindow", pr.context_window},
+                {"maxOutputTokens", pr.max_output_tokens},
+                {"defaultMaxOutput", pr.default_max_output},
+                {"reasoning", pr.reasoning},
+                {"supportsImages", pr.supports_images},
+                {"preserveReasoning", pr.preserve_reasoning},
+                {"efforts", std::move(effs)},
             }));
         }
         write_json_resp(writer, 200, JsonValue::object({{"ok", true}, {"presets", std::move(arr)}}));

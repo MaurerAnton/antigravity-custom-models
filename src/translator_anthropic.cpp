@@ -500,7 +500,22 @@ std::expected<JsonValue, std::string> gemini_to_anthropic(
     }
 
     bool thinking_active = false;
-    if (opts.model.reasoning && !iequals_ascii(opts.model.thinking.mode, "off")) {
+    const bool is_deepseek = opts.provider.is_deepseek();
+    if (is_deepseek) {
+        std::string eff = resolve_effective_effort(gemini_req, opts);
+        bool on = opts.model.reasoning && !iequals_ascii(opts.model.thinking.mode, "off") &&
+                  eff != "off" && eff != "none";
+        if (!on) {
+            out.set("thinking", JsonValue::object({{"type", "disabled"}}));
+        } else {
+            // DeepSeek Anthropic API: thinking.type="enabled" (budget_tokens ignored) + output_config.effort in {low,high,max}.
+            std::string mapped = (eff == "minimal" || eff == "low") ? "low"
+                                 : ((eff == "max" || eff == "ultra") ? "max" : "high");
+            out.set("thinking", JsonValue::object({{"type", "enabled"}}));
+            out.set("output_config", JsonValue::object({{"effort", mapped}}));
+            thinking_active = true;
+        }
+    } else if (opts.model.reasoning && !iequals_ascii(opts.model.thinking.mode, "off")) {
         std::string eff = resolve_effective_effort(gemini_req, opts);
         if (eff == "off" || eff == "none") {
             out.set("thinking", JsonValue::object({{"type", "disabled"}}));
@@ -527,20 +542,24 @@ std::expected<JsonValue, std::string> gemini_to_anthropic(
     }
 
     // Non-Claude Anthropic-compatible providers (e.g. DeepSeek Anthropic endpoint)
-    // require a leading thinking block on assistant tool_use turns when thinking is enabled.
+    // require a leading thinking block on assistant turns in thinking mode (for DeepSeek,
+    // on EVERY assistant turn when `tools` is present, even turns without tool_use).
     if (!require_sig && thinking_active) {
+        const bool require_all_assistant = is_deepseek && out.contains("tools");
         for (auto& m : messages) {
             if (m.find("role")->as_string_view() != "assistant") continue;
             auto& arr = m["content"].mutable_array();
             if (arr.empty() || is_thinking_block(arr.front())) continue;
-            bool has_tu = false;
-            for (const auto& b : arr) {
-                if (b.find("type") && b.find("type")->as_string_view() == "tool_use") {
-                    has_tu = true;
-                    break;
+            bool need_block = require_all_assistant;
+            if (!need_block) {
+                for (const auto& b : arr) {
+                    if (b.find("type") && b.find("type")->as_string_view() == "tool_use") {
+                        need_block = true;
+                        break;
+                    }
                 }
             }
-            if (has_tu) {
+            if (need_block) {
                 arr.insert(arr.begin(), JsonValue::object({{"type", "thinking"}, {"thinking", "..."}}));
             }
         }
