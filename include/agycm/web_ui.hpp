@@ -110,6 +110,7 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
 <header>
   <h1>Antigravity Custom Models <span class="badge accent">C++26</span> <span id="healthBadge" class="badge">Connecting...</span></h1>
   <div class="row" style="margin:0">
+    <button type="button" onclick="refreshAll()">Refresh</button>
     <button type="button" onclick="syncAntigravity()">Sync Antigravity</button>
     <button type="button" id="saveBtn" class="primary" onclick="saveConfig()">Save &amp; Apply</button>
   </div>
@@ -974,8 +975,17 @@ async function refreshAll() {
 renderProviders();
 renderSubagents();
 refreshAll();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !DIRTY) refreshAll();
+});
+window.addEventListener('focus', () => {
+  if (!DIRTY) refreshAll();
+});
 setInterval(() => {
-  if (!document.hidden && CFG_LOADED) refreshOverview().catch(() => {});
+  if (!document.hidden && CFG_LOADED) {
+    if (!DIRTY) refreshAll();
+    else refreshOverview().catch(() => {});
+  }
 }, 10000);
 </script>
 </body>

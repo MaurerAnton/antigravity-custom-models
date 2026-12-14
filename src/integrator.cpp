@@ -379,7 +379,10 @@ function loadHtml() {
 }
 
 const app = new SidecarApp();
-app.page('/', () => new Response(loadHtml(), { contentType: 'text/html; charset=utf-8' }));
+app.page('/', () => new Response(loadHtml(), {
+  contentType: 'text/html; charset=utf-8',
+  headers: { 'Cache-Control': 'no-store' },
+}));
 
 function register(route, handler, method = 'GET') {
   app.api(`/api${route}`, handler, method);
