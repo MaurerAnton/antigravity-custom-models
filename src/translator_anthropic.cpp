@@ -281,7 +281,21 @@ std::expected<JsonValue, std::string> gemini_to_anthropic(
     JsonValue desired_tc;
     if (const auto* tc = gemini_req.find("toolConfig"); tc && tc->is_object()) {
         if (const auto* fcc = tc->find("functionCallingConfig"); fcc && fcc->is_object()) {
-            std::string mode = to_lower_ascii(fcc->find("mode") ? fcc->find("mode")->as_string() : "");
+            std::string mode;
+            if (const auto* mv = fcc->find("mode"); mv) {
+                if (mv->is_number()) {
+                    switch (mv->as_int(0)) {
+                        case 1: case 4: mode = "auto"; break;
+                        case 2: mode = "any"; break;
+                        case 3: mode = "none"; break;
+                        default: break;
+                    }
+                } else if (mv->is_string()) {
+                    mode = to_lower_ascii(trim_ascii(mv->as_string_view()));
+                    if (mode.starts_with("mode_")) mode.erase(0, 5);
+                    if (mode == "validated") mode = "auto";
+                }
+            }
             if (mode == "none") tool_choice_none = true;
             else if (mode == "any") {
                 const auto* allowed = fcc->find("allowedFunctionNames");

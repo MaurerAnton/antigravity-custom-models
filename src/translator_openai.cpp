@@ -26,6 +26,79 @@ bool is_schema_int_keyword(std::string_view k) {
     return false;
 }
 
+bool is_schema_num_keyword(std::string_view k) {
+    static constexpr std::array<std::string_view, 5> kKeys = {
+        "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"
+    };
+    for (auto key : kKeys) {
+        if (k == key) return true;
+    }
+    return false;
+}
+
+bool is_schema_map_keyword(std::string_view k) {
+    return k == "properties" || k == "$defs" || k == "definitions" ||
+           k == "patternProperties" || k == "dependentSchemas";
+}
+
+bool is_schema_literal_keyword(std::string_view k) {
+    return k == "enum" || k == "const" || k == "default" || k == "examples";
+}
+
+// Converts Google Gemini / CloudCode protobuf Type enum (int 1..7 or "STRING"/"TYPE_STRING")
+// into standard lowercase JSON Schema type strings.
+std::string normalize_schema_type_token(const JsonValue& v) {
+    auto from_enum_int = [](std::int64_t n) -> std::string {
+        switch (n) {
+            case 1: return "string";
+            case 2: return "number";
+            case 3: return "integer";
+            case 4: return "boolean";
+            case 5: return "array";
+            case 6: return "object";
+            case 7: return "null";
+            default: return {};
+        }
+    };
+    if (v.is_number()) {
+        return from_enum_int(v.as_int(0));
+    }
+    if (!v.is_string()) return {};
+    std::string low = to_lower_ascii(trim_ascii(v.as_string_view()));
+    if (low.starts_with("type_")) low.erase(0, 5);
+    if (low == "string" || low == "number" || low == "integer" ||
+        low == "boolean" || low == "array" || low == "object" || low == "null") {
+        return low;
+    }
+    if (low == "bool") return "boolean";
+    if (low == "int" || low == "int32" || low == "int64") return "integer";
+    if (low == "float" || low == "double") return "number";
+    std::int64_t num = 0;
+    auto [p, ec] = std::from_chars(low.data(), low.data() + low.size(), num);
+    if (ec == std::errc{} && p == low.data() + low.size()) {
+        return from_enum_int(num);
+    }
+    return {};
+}
+
+std::string parse_tool_calling_mode(const JsonValue* v) {
+    if (!v) return {};
+    if (v->is_number()) {
+        switch (v->as_int(0)) {
+            case 1: return "auto";
+            case 2: return "any";
+            case 3: return "none";
+            case 4: return "auto";  // VALIDATED
+            default: return {};
+        }
+    }
+    if (!v->is_string()) return {};
+    std::string m = to_lower_ascii(trim_ascii(v->as_string_view()));
+    if (m.starts_with("mode_")) m.erase(0, 5);
+    if (m == "validated") return "auto";
+    return m;
+}
+
 const JsonValue* effective_system(const JsonValue& req) {
     if (const auto* s = req.find("systemInstruction"); s && s->is_object()) return s;
     if (const auto* s = req.find("system_instruction"); s && s->is_object()) return s;
@@ -227,9 +300,30 @@ JsonValue normalize_json_schema(const JsonValue& schema) {
     }
     JsonObject out;
     for (const auto& [k, v] : schema.as_object()) {
-        if (k == "$schema") continue;
-        if (k == "type" && v.is_string()) {
-            out.emplace(k, JsonValue(to_lower_ascii(v.as_string_view())));
+        // Strip Gemini / OpenAPI-only keywords rejected by strict JSON Schema validators
+        if (k == "$schema" || k == "$id" || k == "propertyOrdering" || k == "nullable" || k == "example") {
+            continue;
+        }
+        if (k == "format" && v.is_string() && iequals_ascii(trim_ascii(v.as_string_view()), "enum")) {
+            continue;
+        }
+        if (k == "type") {
+            if (v.is_array()) {
+                JsonArray types;
+                std::set<std::string> seen;
+                for (const auto& elem : v.as_array()) {
+                    std::string t = normalize_schema_type_token(elem);
+                    if (!t.empty() && seen.insert(t).second) types.emplace_back(std::move(t));
+                }
+                if (types.size() == 1) {
+                    out.emplace(k, std::move(types[0]));
+                } else if (!types.empty()) {
+                    out.emplace(k, JsonValue(std::move(types)));
+                }
+            } else {
+                std::string t = normalize_schema_type_token(v);
+                if (!t.empty()) out.emplace(k, JsonValue(std::move(t)));
+            }
             continue;
         }
         if (is_schema_int_keyword(k) && v.is_string()) {
@@ -241,16 +335,79 @@ JsonValue normalize_json_schema(const JsonValue& schema) {
                 continue;
             }
         }
-        if (k == "properties" && v.is_object()) {
-            JsonObject props;
-            for (const auto& [pk, pv] : v.as_object()) {
-                props.emplace(pk, normalize_json_schema(pv));
+        if (is_schema_num_keyword(k) && v.is_string()) {
+            std::string trimmed = trim_ascii(v.as_string_view());
+            double d = 0.0;
+            auto [p, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), d);
+            if (ec == std::errc{} && p == trimmed.data() + trimmed.size()) {
+                out.emplace(k, JsonValue(d));
+                continue;
             }
-            out.emplace(k, JsonValue(std::move(props)));
+        }
+        if (is_schema_map_keyword(k) && v.is_object()) {
+            JsonObject mapped;
+            for (const auto& [pk, pv] : v.as_object()) {
+                mapped.emplace(pk, normalize_json_schema(pv));
+            }
+            out.emplace(k, JsonValue(std::move(mapped)));
+            continue;
+        }
+        if (is_schema_literal_keyword(k)) {
+            out.emplace(k, v);
+            continue;
+        }
+        if (k == "required" && v.is_array()) {
+            JsonArray reqs;
+            std::set<std::string> seen;
+            for (const auto& elem : v.as_array()) {
+                if (elem.is_string() && !elem.as_string_view().empty() && seen.insert(elem.as_string()).second) {
+                    reqs.emplace_back(elem.as_string());
+                }
+            }
+            if (!reqs.empty()) out.emplace(k, JsonValue(std::move(reqs)));
             continue;
         }
         out.emplace(k, normalize_json_schema(v));
     }
+
+    // Infer missing type for TYPE_UNSPECIFIED (0) or omitted type
+    if (!out.contains("type")) {
+        if (out.contains("properties")) {
+            out.emplace("type", JsonValue("object"));
+        } else if (out.contains("items")) {
+            out.emplace("type", JsonValue("array"));
+        } else if (auto it = out.find("enum"); it != out.end() && it->second.is_array() && !it->second.empty()) {
+            bool all_str = true;
+            for (const auto& e : it->second.as_array()) {
+                if (!e.is_string()) { all_str = false; break; }
+            }
+            if (all_str) out.emplace("type", JsonValue("string"));
+        }
+    }
+
+    if (auto it = out.find("type"); it != out.end() && it->second.is_string()) {
+        const auto t = it->second.as_string_view();
+        if (t == "object" && !out.contains("properties")) {
+            out.emplace("properties", JsonValue::object());
+        } else if (t == "array" && !out.contains("items")) {
+            out.emplace("items", JsonValue::object());
+        }
+    }
+
+    // Keep only required keys present in properties when properties is explicitly declared
+    if (auto pit = out.find("properties"); pit != out.end() && pit->second.is_object()) {
+        if (auto rit = out.find("required"); rit != out.end() && rit->second.is_array()) {
+            JsonArray filtered;
+            for (const auto& r : rit->second.as_array()) {
+                if (r.is_string() && pit->second.contains(r.as_string_view())) {
+                    filtered.push_back(r);
+                }
+            }
+            if (filtered.empty()) out.erase(rit);
+            else rit->second = JsonValue(std::move(filtered));
+        }
+    }
+
     return JsonValue(std::move(out));
 }
 
@@ -398,7 +555,7 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
     JsonValue desired_tool_choice;
     if (const auto* tc = gemini_req.find("toolConfig"); tc && tc->is_object()) {
         if (const auto* fcc = tc->find("functionCallingConfig"); fcc && fcc->is_object()) {
-            std::string mode = to_lower_ascii(fcc->find("mode") ? fcc->find("mode")->as_string() : "");
+            std::string mode = parse_tool_calling_mode(fcc->find("mode"));
             if (mode == "none") {
                 tool_choice_none = true;
             } else if (mode == "any") {

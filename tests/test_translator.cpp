@@ -246,4 +246,73 @@ AGYCM_TEST(deepseek_docs_limits_thinking_and_reasoning_content) {
     REQUIRE_EQ((*req_resp)["output_config"]["effort"].as_string(), "max");
 }
 
+AGYCM_TEST(cloudcode_protobuf_integer_tool_schema_normalization) {
+    // Reproduces Antigravity CloudCode tool declarations where google.ai.generativelanguage.v1beta.Type
+    // is serialized as protobuf integer enums (1=STRING, 2=NUMBER, 3=INTEGER, 4=BOOLEAN, 5=ARRAY, 6=OBJECT).
+    JsonValue cloud_req = JsonValue::object({
+        {"toolConfig", JsonValue::object({
+            {"functionCallingConfig", JsonValue::object({{"mode", 1}})},
+        })},
+        {"tools", JsonValue::array({
+            JsonValue::object({
+                {"functionDeclarations", JsonValue::array({
+                    JsonValue::object({
+                        {"name", "send_message"},
+                        {"description", "Send a message to another agent."},
+                        {"parameters", JsonValue::object({
+                            {"type", 6},
+                            {"propertyOrdering", JsonValue::array({"Message", "Recipient"})},
+                            {"properties", JsonValue::object({
+                                {"Message", JsonValue::object({{"type", 1}, {"nullable", false}})},
+                                {"Recipient", JsonValue::object({{"type", 1}, {"minLength", "1"}})},
+                                {"Priority", JsonValue::object({{"type", 3}, {"minimum", "0"}})},
+                                {"Weight", JsonValue::object({{"type", 2}})},
+                                {"Urgent", JsonValue::object({{"type", 4}})},
+                                {"Tags", JsonValue::object({{"type", 5}})},
+                                {"Kind", JsonValue::object({{"type", "TYPE_STRING"}, {"format", "enum"}, {"enum", JsonValue::array({"a", "b"})}})},
+                                {"type", JsonValue::object({{"type", 1}})},  // property literally named "type"
+                                {"Meta", JsonValue::object({{"type", 0}, {"properties", JsonValue::object({{"k", JsonValue::object({{"type", 1}})}})}})},
+                            })},
+                            {"required", JsonValue::array({"Message", "Recipient", "MissingGhost"})},
+                        })},
+                    }),
+                })},
+            }),
+        })},
+        {"contents", JsonValue::array({
+            JsonValue::object({{"role", "user"}, {"parts", JsonValue::array({JsonValue::object({{"text", "hi"}})})}}),
+        })},
+    });
+
+    TranslateOptions opts;
+    opts.provider.id = "deepseek";
+    opts.provider.api = ApiDialect::OpenAIChat;
+    opts.provider.base_url = "https://api.deepseek.com";
+    opts.model.id = "deepseek-flash";
+    opts.model.supports_tools = true;
+
+    auto oai = gemini_to_openai_chat(cloud_req, opts);
+    REQUIRE(oai.has_value());
+    REQUIRE_EQ((*oai)["tool_choice"].as_string(), "auto");
+
+    const auto& params = (*oai)["tools"].as_array()[0]["function"]["parameters"];
+    REQUIRE_EQ(params["type"].as_string(), "object");
+    REQUIRE(!params.contains("propertyOrdering"));
+    const auto& props = params["properties"];
+    REQUIRE_EQ(props["Message"]["type"].as_string(), "string");
+    REQUIRE(!props["Message"].contains("nullable"));
+    REQUIRE_EQ(props["Recipient"]["type"].as_string(), "string");
+    REQUIRE_EQ(props["Recipient"]["minLength"].as_int(), 1);
+    REQUIRE_EQ(props["Priority"]["type"].as_string(), "integer");
+    REQUIRE_EQ(props["Weight"]["type"].as_string(), "number");
+    REQUIRE_EQ(props["Urgent"]["type"].as_string(), "boolean");
+    REQUIRE_EQ(props["Tags"]["type"].as_string(), "array");
+    REQUIRE(props["Tags"]["items"].is_object());
+    REQUIRE_EQ(props["Kind"]["type"].as_string(), "string");
+    REQUIRE(!props["Kind"].contains("format"));
+    REQUIRE_EQ(props["type"]["type"].as_string(), "string");
+    REQUIRE_EQ(props["Meta"]["type"].as_string(), "object");
+    REQUIRE_EQ(params["required"].size(), 2u);  // MissingGhost filtered out
+}
+
 int main() { return agycm::test::run_all(); }
