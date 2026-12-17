@@ -160,6 +160,16 @@ You can also toggle **Route ALL subagents to custom model** at any time from the
 
 ---
 
+## Request Shrinker Workaround (Large Multi-Image Gemini Requests)
+
+In long Antigravity sessions with many embedded screenshots or images, outbound `/v1internal:streamGenerateContent` payloads can exceed Google Cloud Code Assist's request-size limit (~20–32 MiB) and fail with HTTP `400`/`413`.
+
+This repository includes a lightweight, RAM-optimized loopback proxy ([`tools/agy-request-shrinker.py`](tools/agy-request-shrinker.py)) that sits in front of `agy-custom-models` (`127.0.0.1:24190 -> 127.0.0.1:24191`) and automatically strips only the **oldest** embedded base64 images when a request exceeds `16 MiB` while keeping recent images, text, and tool calls intact.
+
+See the step-by-step Linux/systemd installation guide in [**`docs/REQUEST_SHRINKER.md`**](docs/REQUEST_SHRINKER.md).
+
+---
+
 ## Security & Privacy
 
 - **Loopback-only binding:** Non-loopback listen hosts (such as `0.0.0.0`) are rejected at both config load and save time.
