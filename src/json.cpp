@@ -34,7 +34,20 @@ void append_utf8(std::string& out, std::uint32_t cp) {
 
 void write_escaped_string(std::string& out, std::string_view s) {
     out.push_back('"');
-    for (unsigned char c : s) {
+    std::size_t i = 0;
+    const std::size_t n = s.size();
+    while (i < n) {
+        std::size_t run_start = i;
+        while (i < n) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c < 0x20u || c == '"' || c == '\\') break;
+            ++i;
+        }
+        if (i > run_start) {
+            out.append(s.data() + run_start, i - run_start);
+        }
+        if (i >= n) break;
+        unsigned char c = static_cast<unsigned char>(s[i++]);
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -44,11 +57,7 @@ void write_escaped_string(std::string& out, std::string_view s) {
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
             default:
-                if (c < 0x20u) {
-                    out += std::format("\\u{:04x}", static_cast<unsigned int>(c));
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
+                out += std::format("\\u{:04x}", static_cast<unsigned int>(c));
                 break;
         }
     }
@@ -225,7 +234,18 @@ private:
         }
         ++pos_;
         std::string out;
-        while (pos_ < src_.size()) {
+        const std::size_t n = src_.size();
+        while (pos_ < n) {
+            std::size_t run_start = pos_;
+            while (pos_ < n) {
+                unsigned char c = static_cast<unsigned char>(src_[pos_]);
+                if (c == '"' || c == '\\' || c < 0x20u) break;
+                ++pos_;
+            }
+            if (pos_ > run_start) {
+                out.append(src_.data() + run_start, pos_ - run_start);
+            }
+            if (pos_ >= n) break;
             unsigned char c = static_cast<unsigned char>(src_[pos_++]);
             if (c == '"') {
                 return out;
@@ -233,11 +253,7 @@ private:
             if (c < 0x20u) {
                 return std::unexpected(std::format("unescaped control character at byte {}", pos_ - 1));
             }
-            if (c != '\\') {
-                out.push_back(static_cast<char>(c));
-                continue;
-            }
-            if (pos_ >= src_.size()) {
+            if (pos_ >= n) {
                 return std::unexpected("unterminated escape sequence");
             }
             char esc = src_[pos_++];
@@ -255,7 +271,7 @@ private:
                     if (!u1) return std::unexpected(u1.error());
                     std::uint32_t cp = *u1;
                     if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                        if (pos_ + 2 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+                        if (pos_ + 2 <= n && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
                             pos_ += 2;
                             auto u2 = parse_hex4();
                             if (!u2) return std::unexpected(u2.error());

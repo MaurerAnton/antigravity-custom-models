@@ -67,10 +67,12 @@ bool ProviderConfig::is_official_openai() const {
 bool ProviderConfig::is_deepseek() const {
     if (auto u = parse_url(base_url); u) {
         std::string h = to_lower_ascii(u->host);
-        if (h == "api.deepseek.com" || h.ends_with(".deepseek.com")) return true;
+        if (h == "api.deepseek.com" || h.ends_with(".deepseek.com") ||
+            h == "api.koicompute.co" || h.ends_with(".koicompute.co")) return true;
     }
     std::string pid = to_lower_ascii(id);
-    return pid == "deepseek" || pid.starts_with("deepseek-") || pid.starts_with("deepseek_");
+    return pid == "deepseek" || pid.starts_with("deepseek-") || pid.starts_with("deepseek_") ||
+           pid == "koicompute" || pid.starts_with("koicompute-") || pid.starts_with("koicompute_");
 }
 
 std::string Config::endpoint_base() const {

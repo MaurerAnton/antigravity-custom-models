@@ -249,18 +249,19 @@ std::expected<std::string, std::string> zlib_decompress_bounded(
     zs.avail_in = static_cast<uInt>(compressed.size());
 
     std::string out;
-    char buf[16384];
+    out.reserve(std::min<std::size_t>(compressed.size() * 2, std::min<std::size_t>(max_bytes, 16u << 20)));
+    std::vector<char> buf(65536);
     int ret = Z_OK;
     while (ret != Z_STREAM_END) {
-        zs.next_out = reinterpret_cast<Bytef*>(buf);
-        zs.avail_out = sizeof(buf);
+        zs.next_out = reinterpret_cast<Bytef*>(buf.data());
+        zs.avail_out = static_cast<uInt>(buf.size());
         ret = inflate(&zs, Z_NO_FLUSH);
-        std::size_t produced = sizeof(buf) - zs.avail_out;
+        std::size_t produced = buf.size() - zs.avail_out;
         if (out.size() + produced > max_bytes) {
             inflateEnd(&zs);
             return std::unexpected("decompressed payload exceeds size limit");
         }
-        out.append(buf, produced);
+        out.append(buf.data(), produced);
         if (ret != Z_OK && ret != Z_STREAM_END) {
             inflateEnd(&zs);
             return std::unexpected("zlib inflate error");
@@ -281,6 +282,37 @@ std::expected<std::string, std::string> gunzip_bounded(std::string_view compress
 
 std::expected<std::string, std::string> inflate_bounded(std::string_view compressed, std::size_t max_bytes) {
     return zlib_decompress_bounded(compressed, MAX_WBITS, max_bytes);
+}
+
+std::expected<std::string, std::string> gzip_compress(std::string_view input, int level) {
+    z_stream zs{};
+    if (deflateInit2(&zs, level, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return std::unexpected("zlib deflateInit2 failed");
+    }
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    zs.avail_in = static_cast<uInt>(input.size());
+
+    std::string out;
+    out.reserve(std::min<std::size_t>(input.size() / 2 + 64, 16u << 20));
+    std::vector<char> buf(65536);
+    int ret = Z_OK;
+    while (ret != Z_STREAM_END) {
+        zs.next_out = reinterpret_cast<Bytef*>(buf.data());
+        zs.avail_out = static_cast<uInt>(buf.size());
+        ret = deflate(&zs, Z_FINISH);
+        if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
+            deflateEnd(&zs);
+            return std::unexpected("zlib deflate error");
+        }
+        std::size_t produced = buf.size() - zs.avail_out;
+        out.append(buf.data(), produced);
+        if (ret == Z_BUF_ERROR && produced == 0) {
+            deflateEnd(&zs);
+            return std::unexpected("zlib deflate stalled");
+        }
+    }
+    deflateEnd(&zs);
+    return out;
 }
 
 void SseParser::feed(std::string_view chunk, const std::function<void(const SseEvent&)>& on_event) {

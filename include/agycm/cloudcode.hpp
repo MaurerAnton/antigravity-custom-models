@@ -51,6 +51,7 @@ struct SanitizeResult {
     bool stripped_gzip = false;
     bool modified = false;
 };
+[[nodiscard]] bool sanitize_cloudcode_json(JsonValue& val);
 [[nodiscard]] SanitizeResult sanitize_cloudcode_request_body(std::string_view raw, std::string_view content_encoding);
 
 // Wraps a GeminiResponse JSON object in Antigravity's CloudCode envelope.

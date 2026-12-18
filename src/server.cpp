@@ -22,7 +22,8 @@ namespace agycm {
 
 namespace {
 
-constexpr std::size_t kMaxRequestBodyBytes = 32u << 20;
+constexpr std::size_t kMaxRequestBodyBytes = 512u << 20;
+constexpr int kMaxKeepAliveRequests = 256;
 constexpr std::size_t kMaxRecentEvents = 100;
 constexpr std::string_view kAnthropicVersion = "2023-06-01";
 constexpr std::string_view kH2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -141,7 +142,8 @@ bool io_write_all(int fd, SSL* ssl, std::string_view data) {
     while (off < data.size()) {
         ssize_t n = 0;
         if (ssl) {
-            n = SSL_write(ssl, data.data() + off, static_cast<int>(data.size() - off));
+            const int chunk = static_cast<int>(std::min<std::size_t>(data.size() - off, 65536));
+            n = SSL_write(ssl, data.data() + off, chunk);
             if (n <= 0) {
                 int err = SSL_get_error(ssl, static_cast<int>(n));
                 if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
@@ -175,14 +177,39 @@ ssize_t io_read_some(int fd, SSL* ssl, char* buf, std::size_t cap) {
     }
 }
 
-bool parse_http1_request(int fd, SSL* ssl, std::string& leftover, HttpRequest& out) {
-    char tmp[16384];
+enum class Http1ParseStatus {
+    Ok,
+    EofOrError,
+    BodyTooLarge,
+};
+
+bool read_exact_into(
+    int fd, SSL* ssl, std::string& leftover, std::string& dst, std::size_t need, std::vector<char>& tmp) {
+    if (need == 0) return true;
+    if (!leftover.empty()) {
+        std::size_t take = std::min(leftover.size(), need);
+        dst.append(leftover.data(), take);
+        leftover.erase(0, take);
+        need -= take;
+    }
+    while (need > 0) {
+        std::size_t chunk = std::min(need, tmp.size());
+        ssize_t n = io_read_some(fd, ssl, tmp.data(), chunk);
+        if (n <= 0) return false;
+        dst.append(tmp.data(), static_cast<std::size_t>(n));
+        need -= static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+Http1ParseStatus parse_http1_request(int fd, SSL* ssl, std::string& leftover, HttpRequest& out) {
+    std::vector<char> tmp(65536);
     std::size_t hdr_end = leftover.find("\r\n\r\n");
     while (hdr_end == std::string::npos) {
-        ssize_t n = io_read_some(fd, ssl, tmp, sizeof(tmp));
-        if (n <= 0) return false;
-        leftover.append(tmp, static_cast<std::size_t>(n));
-        if (leftover.size() > 256 * 1024) return false;
+        ssize_t n = io_read_some(fd, ssl, tmp.data(), tmp.size());
+        if (n <= 0) return Http1ParseStatus::EofOrError;
+        leftover.append(tmp.data(), static_cast<std::size_t>(n));
+        if (leftover.size() > 256 * 1024) return Http1ParseStatus::EofOrError;
         hdr_end = leftover.find("\r\n\r\n");
     }
 
@@ -191,9 +218,9 @@ bool parse_http1_request(int fd, SSL* ssl, std::string& leftover, HttpRequest& o
     std::string_view req_line = (first_crlf == std::string_view::npos) ? hdr_block : hdr_block.substr(0, first_crlf);
 
     auto sp1 = req_line.find(' ');
-    if (sp1 == std::string_view::npos) return false;
+    if (sp1 == std::string_view::npos) return Http1ParseStatus::EofOrError;
     auto sp2 = req_line.find(' ', sp1 + 1);
-    if (sp2 == std::string_view::npos) return false;
+    if (sp2 == std::string_view::npos) return Http1ParseStatus::EofOrError;
 
     out = HttpRequest{};
     out.method = std::string(req_line.substr(0, sp1));
@@ -224,54 +251,95 @@ bool parse_http1_request(int fd, SSL* ssl, std::string& leftover, HttpRequest& o
 
     leftover.erase(0, hdr_end + 4);
 
-    // Handle Expect: 100-continue
-    if (iequals_ascii(get_header(out.headers, "expect"), "100-continue")) {
-        io_write_all(fd, ssl, "HTTP/1.1 100 Continue\r\n\r\n");
+    std::string te = to_lower_ascii(get_header(out.headers, "transfer-encoding"));
+    const bool is_chunked = te.find("chunked") != std::string::npos;
+    std::optional<std::size_t> content_length;
+    if (!is_chunked) {
+        if (std::string cl_s = trim_ascii(get_header(out.headers, "content-length")); !cl_s.empty()) {
+            std::size_t cl = 0;
+            auto [p, ec] = std::from_chars(cl_s.data(), cl_s.data() + cl_s.size(), cl);
+            if (ec != std::errc{} || p != cl_s.data() + cl_s.size()) {
+                return Http1ParseStatus::EofOrError;
+            }
+            if (cl > kMaxRequestBodyBytes) {
+                return Http1ParseStatus::BodyTooLarge;
+            }
+            content_length = cl;
+        }
     }
 
-    std::string te = to_lower_ascii(get_header(out.headers, "transfer-encoding"));
-    if (te.find("chunked") != std::string::npos) {
+    // Handle Expect: 100-continue only after header and Content-Length validation
+    if (iequals_ascii(get_header(out.headers, "expect"), "100-continue")) {
+        if (!io_write_all(fd, ssl, "HTTP/1.1 100 Continue\r\n\r\n")) {
+            return Http1ParseStatus::EofOrError;
+        }
+    }
+
+    if (is_chunked) {
         while (true) {
             std::size_t crlf = leftover.find("\r\n");
             while (crlf == std::string::npos) {
-                ssize_t n = io_read_some(fd, ssl, tmp, sizeof(tmp));
-                if (n <= 0) return false;
-                leftover.append(tmp, static_cast<std::size_t>(n));
+                ssize_t n = io_read_some(fd, ssl, tmp.data(), tmp.size());
+                if (n <= 0) return Http1ParseStatus::EofOrError;
+                leftover.append(tmp.data(), static_cast<std::size_t>(n));
+                if (leftover.size() > 64 * 1024) return Http1ParseStatus::EofOrError;
                 crlf = leftover.find("\r\n");
             }
             std::string sz_str = trim_ascii(std::string_view(leftover).substr(0, crlf));
             if (auto semi = sz_str.find(';'); semi != std::string::npos) sz_str.resize(semi);
+            sz_str = trim_ascii(sz_str);
             std::size_t csz = 0;
             auto [p, ec] = std::from_chars(sz_str.data(), sz_str.data() + sz_str.size(), csz, 16);
-            if (ec != std::errc{}) return false;
+            if (ec != std::errc{} || p != sz_str.data() + sz_str.size()) {
+                return Http1ParseStatus::EofOrError;
+            }
             leftover.erase(0, crlf + 2);
             if (csz == 0) {
-                if (leftover.size() >= 2) leftover.erase(0, 2);
+                // Consume optional trailer header lines until the terminating empty CRLF line
+                while (true) {
+                    std::size_t tcrlf = leftover.find("\r\n");
+                    while (tcrlf == std::string::npos) {
+                        ssize_t n = io_read_some(fd, ssl, tmp.data(), tmp.size());
+                        if (n <= 0) return Http1ParseStatus::EofOrError;
+                        leftover.append(tmp.data(), static_cast<std::size_t>(n));
+                        if (leftover.size() > 64 * 1024) return Http1ParseStatus::EofOrError;
+                        tcrlf = leftover.find("\r\n");
+                    }
+                    leftover.erase(0, tcrlf + 2);
+                    if (tcrlf == 0) break;
+                }
                 break;
             }
-            if (out.body.size() + csz > kMaxRequestBodyBytes) return false;
-            while (leftover.size() < csz + 2) {
-                ssize_t n = io_read_some(fd, ssl, tmp, sizeof(tmp));
-                if (n <= 0) return false;
-                leftover.append(tmp, static_cast<std::size_t>(n));
+            if (csz > kMaxRequestBodyBytes || out.body.size() > kMaxRequestBodyBytes - csz) {
+                return Http1ParseStatus::BodyTooLarge;
             }
-            out.body.append(leftover.data(), csz);
-            leftover.erase(0, csz + 2);
+            if (!read_exact_into(fd, ssl, leftover, out.body, csz, tmp)) {
+                return Http1ParseStatus::EofOrError;
+            }
+            while (leftover.size() < 2) {
+                ssize_t n = io_read_some(fd, ssl, tmp.data(), tmp.size());
+                if (n <= 0) return Http1ParseStatus::EofOrError;
+                leftover.append(tmp.data(), static_cast<std::size_t>(n));
+            }
+            if (leftover[0] != '\r' || leftover[1] != '\n') {
+                return Http1ParseStatus::EofOrError;
+            }
+            leftover.erase(0, 2);
         }
-    } else if (std::string cl_s = get_header(out.headers, "content-length"); !cl_s.empty()) {
-        std::size_t cl = 0;
-        auto [p, ec] = std::from_chars(cl_s.data(), cl_s.data() + cl_s.size(), cl);
-        if (ec != std::errc{} || cl > kMaxRequestBodyBytes) return false;
-        while (leftover.size() < cl) {
-            ssize_t n = io_read_some(fd, ssl, tmp, sizeof(tmp));
-            if (n <= 0) return false;
-            leftover.append(tmp, static_cast<std::size_t>(n));
+    } else if (content_length.has_value()) {
+        const std::size_t cl = *content_length;
+        if (cl > 0) {
+            out.body.reserve(std::min<std::size_t>(cl, 16u << 20));
+            if (!read_exact_into(fd, ssl, leftover, out.body, cl, tmp)) {
+                return Http1ParseStatus::EofOrError;
+            }
         }
-        out.body.assign(leftover.data(), cl);
-        leftover.erase(0, cl);
     }
 
-    return true;
+    if (leftover.empty() && leftover.capacity() > 65536) {
+        std::string().swap(leftover);
+    }
+    return Http1ParseStatus::Ok;
 }
 
 bool is_hop_header(std::string_view name) {
@@ -299,6 +367,7 @@ struct H2StreamState {
     HttpRequest req;
     std::string response_body;
     std::size_t response_offset = 0;
+    bool body_too_large = false;
 };
 
 struct H2SessionCtx {
@@ -356,9 +425,13 @@ int h2_on_header_cb(
 int h2_on_data_chunk_cb(nghttp2_session*, uint8_t, int32_t stream_id, const uint8_t* data, size_t len, void* user_data) {
     auto* ctx = static_cast<H2SessionCtx*>(user_data);
     if (auto it = ctx->streams.find(stream_id); it != ctx->streams.end()) {
-        if (it->second.req.body.size() + len <= kMaxRequestBodyBytes) {
-            it->second.req.body.append(reinterpret_cast<const char*>(data), len);
+        if (it->second.body_too_large) return 0;
+        if (len > kMaxRequestBodyBytes || it->second.req.body.size() > kMaxRequestBodyBytes - len) {
+            it->second.body_too_large = true;
+            std::string().swap(it->second.req.body);
+            return 0;
         }
+        it->second.req.body.append(reinterpret_cast<const char*>(data), len);
     }
     return 0;
 }
@@ -415,7 +488,13 @@ int h2_on_frame_recv_cb(nghttp2_session* session, const nghttp2_frame* frame, vo
     };
     sw.end_stream = []() {};
 
-    ctx->server->dispatch_request(it->second.req, sw);
+    if (it->second.body_too_large) {
+        write_gemini_error(
+            sw, 413, std::format("request body exceeds gateway limit ({} MiB)", kMaxRequestBodyBytes >> 20));
+    } else {
+        ctx->server->dispatch_request(it->second.req, sw);
+    }
+    std::string().swap(it->second.req.body);
     it->second.response_body = std::move(resp_body);
     it->second.response_offset = 0;
 
@@ -612,7 +691,7 @@ void GatewayServer::accept_loop() {
 }
 
 void GatewayServer::handle_client_fd(int client_fd) {
-    timeval tv{30, 0};
+    timeval tv{60, 0};
     ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -688,12 +767,33 @@ void GatewayServer::serve_http2_stream(int fd, SSL* ssl, std::string_view /*init
 
 void GatewayServer::serve_http1_stream(int fd, SSL* ssl) {
     std::string leftover;
-    // Allow up to 32 pipelined/keep-alive requests per connection
-    for (int req_idx = 0; req_idx < 32 && running_.load(); ++req_idx) {
+    // Allow up to kMaxKeepAliveRequests pipelined/keep-alive requests per connection
+    for (int req_idx = 0; req_idx < kMaxKeepAliveRequests && running_.load(); ++req_idx) {
         HttpRequest req;
-        if (!parse_http1_request(fd, ssl, leftover, req)) break;
+        auto parse_status = parse_http1_request(fd, ssl, leftover, req);
+        if (parse_status == Http1ParseStatus::BodyTooLarge) {
+            std::string body = JsonValue::object({
+                {"error", JsonValue::object({
+                    {"code", 413},
+                    {"message", std::format("request body exceeds gateway limit ({} MiB)", kMaxRequestBodyBytes >> 20)},
+                    {"status", "INVALID_ARGUMENT"},
+                })},
+            }).dump();
+            std::string wire = std::format(
+                "HTTP/1.1 413 Payload Too Large\r\n"
+                "Content-Type: application/json; charset=utf-8\r\n"
+                "Cache-Control: no-store\r\n"
+                "Content-Length: {}\r\n"
+                "Connection: close\r\n\r\n{}",
+                body.size(), body);
+            io_write_all(fd, ssl, wire);
+            if (!ssl) ::shutdown(fd, SHUT_WR);
+            break;
+        }
+        if (parse_status != Http1ParseStatus::Ok) break;
 
-        bool keep_alive = !iequals_ascii(get_header(req.headers, "connection"), "close");
+        bool keep_alive = !iequals_ascii(get_header(req.headers, "connection"), "close") &&
+                          (req_idx + 1 < kMaxKeepAliveRequests);
         bool response_sent = false;
         bool is_chunked = false;
         std::atomic<bool> cancelled{false};
@@ -1101,8 +1201,8 @@ void GatewayServer::handle_gemini_proxy(const HttpRequest& req, StreamWriter& wr
         if (auto t = index.resolve_explicit(sel); t) return t->ref;
         return std::nullopt;
     };
-    auto prep = subagent_bridge_.prepare_request(*body_json, cfg, resolve_fn);
-    auto sig = extract_request_signals(prep.body);
+    auto prep = subagent_bridge_.prepare_request_in_place(*body_json, cfg, resolve_fn);
+    auto sig = extract_request_signals(*body_json);
 
     // If the model isn't configured AND isn't overridden by subagent routing AND the caller
     // supplied a real Google API key (not our sentinel), passthrough to Google Gemini upstream.
@@ -1152,7 +1252,7 @@ void GatewayServer::handle_gemini_proxy(const HttpRequest& req, StreamWriter& wr
     bool want_sse = iequals_ascii(get_query_param(req.query, "alt"), "sse") ||
                     (is_stream && get_header(req.headers, "accept").find("text/event-stream") != std::string::npos);
 
-    execute_custom_plan(cfg, *plan, prep.body, prep, requested_model, is_stream, want_sse, false, writer);
+    execute_custom_plan(cfg, *plan, *body_json, prep, requested_model, is_stream, want_sse, false, writer);
 }
 
 void GatewayServer::handle_cloudcode(const HttpRequest& req, StreamWriter& writer) {
@@ -1183,27 +1283,40 @@ void GatewayServer::handle_cloudcode(const HttpRequest& req, StreamWriter& write
         Config cfg = store_.get();
         ModelIndex index(cfg);
 
-        // Decompress gzip if needed to inspect for subagent routing & signature sanitization
-        std::string decoded_body = req.body;
+        // Decompress gzip only if needed (zero-copy view when uncompressed)
+        std::string decompressed;
+        std::string_view decoded_view = req.body;
         bool was_gzip = iequals_ascii(trim_ascii(get_header(req.headers, "content-encoding")), "gzip");
         if (was_gzip) {
             if (auto gunz = gunzip_bounded(req.body); gunz) {
-                decoded_body = std::move(*gunz);
+                decompressed = std::move(*gunz);
+                decoded_view = decompressed;
             }
         }
 
-        if (auto env_json = parse_json(decoded_body); env_json && env_json->is_object()) {
-            const JsonValue* inner = env_json->find("request");
+        std::string forward_body;
+        bool strip_enc = false;
+        std::function<JsonValue(const JsonValue&)> resp_rewriter;
+        bool parsed_ok = false;
+
+        if (auto env_json = parse_json(decoded_view); env_json && env_json->is_object()) {
+            parsed_ok = true;
+            std::string().swap(decompressed);  // Free decompressed buffer immediately after parse
+
+            JsonValue* inner = env_json->find("request");
             bool has_wrapper = (inner && inner->is_object());
-            const JsonValue& gemini_node = has_wrapper ? *inner : *env_json;
+            JsonValue& gemini_node = has_wrapper ? *inner : *env_json;
             std::string req_model = env_json->find("model") ? env_json->find("model")->as_string() : "";
 
             auto resolve_fn = [&](std::string_view sel) -> std::optional<std::string> {
                 if (auto t = index.resolve_explicit(sel); t) return t->ref;
                 return std::nullopt;
             };
-            auto prep = subagent_bridge_.prepare_request(gemini_node, cfg, resolve_fn);
-            auto sig = extract_request_signals(prep.body);
+            const bool bridge_active = cfg.routing.subagents.inject_invoke_subagent_bridge && !index.empty();
+            auto prep = bridge_active
+                            ? subagent_bridge_.prepare_request_in_place(gemini_node, cfg, resolve_fn)
+                            : SubagentBridge::PreparedRequest{};
+            auto sig = extract_request_signals(gemini_node);
 
             // Check whether this native CloudCode generation call is a subagent that must be
             // rerouted to a custom OpenAI/Anthropic-compatible model!
@@ -1223,32 +1336,31 @@ void GatewayServer::handle_cloudcode(const HttpRequest& req, StreamWriter& write
                     }
                     bool is_stream = req.path.ends_with(":streamGenerateContent");
                     bool want_sse = iequals_ascii(get_query_param(req.query, "alt"), "sse") || is_stream;
-                    execute_custom_plan(cfg, *sub_plan, prep.body, prep, req_model, is_stream, want_sse, true, writer);
+                    execute_custom_plan(cfg, *sub_plan, gemini_node, prep, req_model, is_stream, want_sse, true, writer);
                     return;
                 }
             }
 
             // Native parent model call -> passthrough to Google CloudCode.
-            // Sanitize legacy synthetic thought signatures and relax invoke_subagent schema if bridge is active.
-            std::string forward_body;
-            bool strip_enc = false;
-            if (cfg.routing.subagents.inject_invoke_subagent_bridge && !index.empty()) {
-                JsonValue mutated_env = *env_json;
-                if (has_wrapper) mutated_env.set("request", prep.body);
-                else mutated_env = prep.body;
-                auto san = sanitize_cloudcode_request_body(mutated_env.dump(), "");
-                forward_body = san.body;
-                strip_enc = was_gzip;
-            } else {
-                auto san = sanitize_cloudcode_request_body(req.body, get_header(req.headers, "content-encoding"));
-                if (san.modified) {
-                    forward_body = std::move(san.body);
-                    strip_enc = san.stripped_gzip;
+            // Sanitize legacy synthetic thought signatures in-place (zero re-parsing).
+            bool sanitized = sanitize_cloudcode_json(*env_json);
+            bool need_reserialize = (bridge_active && prep.modified) || sanitized;
+            if (need_reserialize) {
+                std::string dumped = env_json->dump();
+                if (was_gzip) {
+                    if (auto gz = gzip_compress(dumped, 1); gz) {
+                        forward_body = std::move(*gz);
+                        strip_enc = false;
+                    } else {
+                        forward_body = std::move(dumped);
+                        strip_enc = true;
+                    }
+                } else {
+                    forward_body = std::move(dumped);
                 }
             }
 
-            std::function<JsonValue(const JsonValue&)> resp_rewriter;
-            if (cfg.routing.subagents.inject_invoke_subagent_bridge && !index.empty()) {
+            if (bridge_active) {
                 std::string pscope = prep.conversation_scope;
                 resp_rewriter = [this, cfg, index, pscope](const JsonValue& payload) {
                     auto rfn = [&](std::string_view sel) -> std::optional<std::string> {
@@ -1260,7 +1372,9 @@ void GatewayServer::handle_cloudcode(const HttpRequest& req, StreamWriter& write
                         [&](const JsonValue& g) { return subagent_bridge_.rewrite_response(g, pscope, cfg, rfn); });
                 };
             }
-
+        }
+        // env_json & decompressed are now freed before waiting on upstream I/O
+        if (parsed_ok) {
             proxy_upstream_passthrough(req, upstreams, forward_body, strip_enc, resp_rewriter, writer);
             return;
         }
@@ -1310,44 +1424,76 @@ void GatewayServer::execute_custom_plan(
     int last_status = 502;
     std::string last_error = "all configured custom model targets failed";
 
+    auto sleep_cancelable_ms = [&](int ms) {
+        int remaining = ms;
+        while (remaining > 0) {
+            if (writer.cancelled && writer.cancelled->load()) return;
+            int step = std::min(remaining, 50);
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+            remaining -= step;
+        }
+    };
+
+    auto is_transient_retryable = [](int status) {
+        return status == 0 || status == 408 || status == 429 || status >= 500;
+    };
+
     for (std::size_t idx = 0; idx < targets.size(); ++idx) {
         const auto& target = targets[idx];
         if (writer.cancelled && writer.cancelled->load()) return;
         if (idx > 0 && !guard_.allow_provider(target.provider.id)) continue;
 
-        auto res = call_provider_target(
-            cfg, target, gemini_req, prep, index, sig.approx_input_tokens,
-            is_stream, want_sse, cloud_envelope, writer);
+        const int max_attempts = (idx == 0) ? 4 : 2;
+        ProviderAttemptResult res;
+        long long latency = 0;
 
-        auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::steady_clock::now() - start_steady).count();
+        for (int attempt = 1; attempt <= max_attempts; ++attempt) {
+            if (writer.cancelled && writer.cancelled->load()) return;
+            if (attempt > 1) {
+                int backoff_ms = 350 * (1 << (attempt - 2));
+                if (backoff_ms > 2500) backoff_ms = 2500;
+                sleep_cancelable_ms(backoff_ms);
+                if (writer.cancelled && writer.cancelled->load()) return;
+            }
 
-        if (res.error.empty()) {
-            guard_.record_success(target.provider.id);
-            record_event(TelemetryEvent{
-                .id = req_id,
-                .timestamp_ms = now_ms,
-                .requested_model = std::string(requested_model),
-                .target_ref = target.ref,
-                .provider_id = target.provider.id,
-                .route_reason = target.reason,
-                .subagent_mode = target.subagent_mode,
-                .via_cloudcode = cloud_envelope,
-                .stream = is_stream,
-                .status = res.status > 0 ? res.status : 200,
-                .input_tokens = res.usage.input_tokens,
-                .output_tokens = res.usage.output_tokens,
-                .cache_read_tokens = res.usage.cache_read_tokens,
-                .latency_ms = latency,
-            });
-            return;
+            res = call_provider_target(
+                cfg, target, gemini_req, prep, index, sig.approx_input_tokens,
+                is_stream, want_sse, cloud_envelope, writer);
+
+            latency = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - start_steady).count();
+
+            if (res.error.empty()) {
+                guard_.record_success(target.provider.id);
+                record_event(TelemetryEvent{
+                    .id = req_id,
+                    .timestamp_ms = now_ms,
+                    .requested_model = std::string(requested_model),
+                    .target_ref = target.ref,
+                    .provider_id = target.provider.id,
+                    .route_reason = target.reason,
+                    .subagent_mode = target.subagent_mode,
+                    .via_cloudcode = cloud_envelope,
+                    .stream = is_stream,
+                    .status = res.status > 0 ? res.status : 200,
+                    .input_tokens = res.usage.input_tokens,
+                    .output_tokens = res.usage.output_tokens,
+                    .cache_read_tokens = res.usage.cache_read_tokens,
+                    .latency_ms = latency,
+                });
+                return;
+            }
+
+            if (res.stream_committed || !is_transient_retryable(res.status)) {
+                break;
+            }
         }
 
         std::string safe_err = redact_secret(res.error, target.provider);
-        last_status = res.status > 0 ? res.status : 502;
+        last_status = (res.status > 0 && !(res.status >= 200 && res.status < 300)) ? res.status : 503;
         last_error = safe_err;
 
-        if (res.status == 0 || res.status >= 500 || res.status == 429) {
+        if (last_status == 0 || last_status >= 500 || last_status == 429) {
             guard_.record_failure(target.provider.id, safe_err);
         } else {
             guard_.record_neutral(target.provider.id);
@@ -1369,7 +1515,7 @@ void GatewayServer::execute_custom_plan(
         });
 
         if (res.stream_committed) return;
-        if (!should_fallback_status(cfg.routing, res.status)) break;
+        if (!should_fallback_status(cfg.routing, last_status)) break;
     }
 
     write_gemini_error(writer, last_status, last_error);
@@ -1399,29 +1545,32 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
         .replay_cache = &replay_cache_,
     };
 
-    std::expected<JsonValue, std::string> req_payload;
-    switch (target.provider.api) {
-        case ApiDialect::AnthropicMessages:
-            req_payload = gemini_to_anthropic(gemini_req, topts);
-            break;
-        case ApiDialect::OpenAIResponses:
-            req_payload = gemini_to_openai_responses(gemini_req, topts);
-            break;
-        case ApiDialect::OpenAIChat:
-        default:
-            req_payload = gemini_to_openai_chat(gemini_req, topts);
-            break;
-    }
-    if (!req_payload) {
-        res.status = 400;
-        res.error = "request translation failed: " + req_payload.error();
-        return res;
-    }
+    std::string body_str;
+    {
+        std::expected<JsonValue, std::string> req_payload;
+        switch (target.provider.api) {
+            case ApiDialect::AnthropicMessages:
+                req_payload = gemini_to_anthropic(gemini_req, topts);
+                break;
+            case ApiDialect::OpenAIResponses:
+                req_payload = gemini_to_openai_responses(gemini_req, topts);
+                break;
+            case ApiDialect::OpenAIChat:
+            default:
+                req_payload = gemini_to_openai_chat(gemini_req, topts);
+                break;
+        }
+        if (!req_payload) {
+            res.status = 400;
+            res.error = "request translation failed: " + req_payload.error();
+            return res;
+        }
+        body_str = req_payload->dump();
+    }  // Release translated JSON DOM before upstream streaming wait
 
     std::string endpoint = resolve_provider_endpoint(target.provider);
     HttpHeaders hdrs = build_provider_headers(target.provider);
     if (is_stream) set_header(hdrs, "Accept", "text/event-stream");
-    std::string body_str = req_payload->dump();
 
     HttpClientOptions copts;
     copts.read_timeout_sec = cfg.server.upstream_timeout_sec;
@@ -1603,6 +1752,18 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
     }
     if (!stream_err.empty()) {
         res.error = stream_err;
+        if (!res.stream_committed && res.status >= 200 && res.status < 300) {
+            std::string low = to_lower_ascii(stream_err);
+            if (low.find("rate") != std::string::npos || low.find("429") != std::string::npos ||
+                low.find("quota") != std::string::npos || low.find("too many") != std::string::npos) {
+                res.status = 429;
+            } else {
+                res.status = 503;
+            }
+        }
+    } else if (!res.stream_committed && upstream_status >= 200 && upstream_status < 300) {
+        res.status = 503;
+        res.error = "upstream closed stream without emitting content";
     }
     return res;
 }

@@ -63,8 +63,9 @@ struct HttpResponse {
 };
 
 [[nodiscard]] std::string_view http_reason_phrase(int status) noexcept;
-[[nodiscard]] std::expected<std::string, std::string> gunzip_bounded(std::string_view compressed, std::size_t max_bytes = 32u << 20);
-[[nodiscard]] std::expected<std::string, std::string> inflate_bounded(std::string_view compressed, std::size_t max_bytes = 32u << 20);
+[[nodiscard]] std::expected<std::string, std::string> gunzip_bounded(std::string_view compressed, std::size_t max_bytes = 512u << 20);
+[[nodiscard]] std::expected<std::string, std::string> inflate_bounded(std::string_view compressed, std::size_t max_bytes = 512u << 20);
+[[nodiscard]] std::expected<std::string, std::string> gzip_compress(std::string_view input, int level = 1);
 
 struct SseEvent {
     std::string event;

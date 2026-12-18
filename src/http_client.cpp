@@ -69,13 +69,23 @@ struct ConnStream {
             if (is_cancelled()) return std::unexpected("request cancelled");
             ssize_t n = 0;
             if (ssl) {
-                n = SSL_write(ssl.get(), data.data() + off, static_cast<int>(data.size() - off));
+                const int chunk = static_cast<int>(std::min<std::size_t>(data.size() - off, 65536));
+                n = SSL_write(ssl.get(), data.data() + off, chunk);
                 if (n <= 0) {
                     int err = SSL_get_error(ssl.get(), static_cast<int>(n));
                     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
                         short ev = (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
                         if (!wait_ready(ev, 30)) return std::unexpected("TLS write timed out or cancelled");
                         continue;
+                    }
+                    unsigned long oerr = ERR_get_error();
+                    if (oerr != 0) {
+                        char ebuf[256];
+                        ERR_error_string_n(oerr, ebuf, sizeof(ebuf));
+                        return std::unexpected(std::string("TLS write error: ") + ebuf);
+                    }
+                    if (err == SSL_ERROR_SYSCALL && errno != 0) {
+                        return std::unexpected(std::string("TLS write error: ") + std::strerror(errno));
                     }
                     return std::unexpected("TLS write error");
                 }
@@ -326,9 +336,10 @@ std::expected<StreamResponseMeta, std::string> HttpClient::execute_once(
         conn.ssl = std::move(ssl);
     }
 
-    // Build HTTP/1.1 request
+    // Build HTTP/1.1 request headers (avoid copying large request bodies into a combined buffer)
+    const bool inline_body = body.size() <= 16384;
     std::string wire;
-    wire.reserve(512 + body.size());
+    wire.reserve(512 + (inline_body ? body.size() : 0));
     wire += std::format("{} {} HTTP/1.1\r\n", method, parsed.request_target());
     wire += std::format("Host: {}\r\n", parsed.host_header());
     wire += "Connection: close\r\n";
@@ -351,10 +362,17 @@ std::expected<StreamResponseMeta, std::string> HttpClient::execute_once(
         wire += std::format("Content-Length: {}\r\n", body.size());
     }
     wire += "\r\n";
-    wire.append(body);
+    if (inline_body) {
+        wire.append(body);
+    }
 
     if (auto wr = conn.write_all(wire); !wr) {
         return std::unexpected(wr.error());
+    }
+    if (!inline_body && !body.empty()) {
+        if (auto wr = conn.write_all(body); !wr) {
+            return std::unexpected(wr.error());
+        }
     }
 
     // Read response status line and headers
@@ -512,7 +530,7 @@ std::expected<StreamResponseMeta, std::string> HttpClient::stream_request(
 
     HttpHeaders cur_headers = headers;
     std::string cur_method(method);
-    std::string cur_body(body);
+    std::string_view cur_body = body;
     bool initial_is_loopback = is_loopback_host(cur_url->host);
 
     for (int hop = 0; hop <= opts.max_redirects; ++hop) {
@@ -565,7 +583,7 @@ std::expected<StreamResponseMeta, std::string> HttpClient::stream_request(
         }
         if (redir_status == 303 || ((redir_status == 301 || redir_status == 302) && iequals_ascii(cur_method, "POST"))) {
             cur_method = "GET";
-            cur_body.clear();
+            cur_body = {};
         }
         cur_url = std::move(*next_parsed);
     }
