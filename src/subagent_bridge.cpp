@@ -47,10 +47,15 @@ std::string extract_conversation_scope(const JsonValue& gemini_req) {
     return {};
 }
 
-void relax_model_property(JsonValue* prop_obj) {
-    if (!prop_obj || !prop_obj->is_object()) return;
-    prop_obj->erase("enum");
-    prop_obj->set("description", std::string(kRelaxedModelDesc));
+bool relax_model_property(JsonValue* prop_obj) {
+    if (!prop_obj || !prop_obj->is_object()) return false;
+    bool changed = prop_obj->erase("enum");
+    const auto* desc = prop_obj->find("description");
+    if (!desc || !desc->is_string() || desc->as_string_view() != kRelaxedModelDesc) {
+        prop_obj->set("description", std::string(kRelaxedModelDesc));
+        changed = true;
+    }
+    return changed;
 }
 
 }  // namespace
@@ -105,9 +110,10 @@ void SubagentBridge::strip_all_markers_from_text(std::string& text, std::vector<
     }
 }
 
-void SubagentBridge::relax_invoke_subagent_schema(JsonValue& gemini_req) {
+bool SubagentBridge::relax_invoke_subagent_schema(JsonValue& gemini_req) {
+    bool modified = false;
     auto* tools = gemini_req.find("tools");
-    if (!tools || !tools->is_array()) return;
+    if (!tools || !tools->is_array()) return false;
     for (auto& group : *tools->as_array_ptr()) {
         auto* decls = group.find("functionDeclarations");
         if (!decls || !decls->is_array()) continue;
@@ -121,8 +127,8 @@ void SubagentBridge::relax_invoke_subagent_schema(JsonValue& gemini_req) {
                 auto* props = params->find("properties");
                 if (!props || !props->is_object()) continue;
                 // Flat form: properties.Model / properties.model
-                relax_model_property(props->find("Model"));
-                relax_model_property(props->find("model"));
+                if (relax_model_property(props->find("Model"))) modified = true;
+                if (relax_model_property(props->find("model"))) modified = true;
                 // Batched form: properties.Subagents.items.properties.Model
                 for (const char* arr_key : {"Subagents", "subagents"}) {
                     auto* arr = props->find(arr_key);
@@ -131,21 +137,21 @@ void SubagentBridge::relax_invoke_subagent_schema(JsonValue& gemini_req) {
                     if (!items || !items->is_object()) continue;
                     auto* iprops = items->find("properties");
                     if (!iprops || !iprops->is_object()) continue;
-                    relax_model_property(iprops->find("Model"));
-                    relax_model_property(iprops->find("model"));
+                    if (relax_model_property(iprops->find("Model"))) modified = true;
+                    if (relax_model_property(iprops->find("model"))) modified = true;
                 }
             }
         }
     }
+    return modified;
 }
 
-SubagentBridge::PreparedRequest SubagentBridge::prepare_request(
-    const JsonValue& gemini_req,
+SubagentBridge::PreparedRequest SubagentBridge::prepare_request_in_place(
+    JsonValue& gemini_req,
     const Config& cfg,
     const ModelResolver& resolve_custom_model) {
 
     PreparedRequest out;
-    out.body = gemini_req;
     out.conversation_scope = extract_conversation_scope(gemini_req);
 
     if (!cfg.routing.subagents.inject_invoke_subagent_bridge) {
@@ -154,7 +160,7 @@ SubagentBridge::PreparedRequest SubagentBridge::prepare_request(
 
     std::vector<std::string> initial_tokens;
 
-    if (auto* contents = out.body.find("contents"); contents && contents->is_array()) {
+    if (auto* contents = gemini_req.find("contents"); contents && contents->is_array()) {
         auto& arr = *contents->as_array_ptr();
         int first_user_idx = -1;
         for (std::size_t i = 0; i < arr.size(); ++i) {
@@ -174,13 +180,16 @@ SubagentBridge::PreparedRequest SubagentBridge::prepare_request(
                 if (!part.is_object()) continue;
                 // Strip markers from text parts; only honor tokens from first user turn as active route.
                 if (auto* text_val = part.find("text"); text_val && text_val->is_string()) {
-                    std::string t = text_val->as_string();
-                    std::vector<std::string> found;
-                    strip_all_markers_from_text(t, found);
-                    if (!found.empty()) {
-                        part.set("text", std::move(t));
-                        if (static_cast<int>(i) == first_user_idx) {
-                            initial_tokens.insert(initial_tokens.end(), found.begin(), found.end());
+                    if (text_val->as_string_view().find(kMarkerPrefix) != std::string_view::npos) {
+                        std::string t = text_val->as_string();
+                        std::vector<std::string> found;
+                        strip_all_markers_from_text(t, found);
+                        if (!found.empty()) {
+                            part.set("text", std::move(t));
+                            out.modified = true;
+                            if (static_cast<int>(i) == first_user_idx) {
+                                initial_tokens.insert(initial_tokens.end(), found.begin(), found.end());
+                            }
                         }
                     }
                 }
@@ -190,10 +199,15 @@ SubagentBridge::PreparedRequest SubagentBridge::prepare_request(
                         if (auto* args = fc->find("args"); args && args->is_object()) {
                             for (const char* pk : {"Prompt", "prompt"}) {
                                 if (auto* pv = args->find(pk); pv && pv->is_string()) {
-                                    std::string pt = pv->as_string();
-                                    std::vector<std::string> ignored;
-                                    strip_all_markers_from_text(pt, ignored);
-                                    if (!ignored.empty()) args->set(pk, std::move(pt));
+                                    if (pv->as_string_view().find(kMarkerPrefix) != std::string_view::npos) {
+                                        std::string pt = pv->as_string();
+                                        std::vector<std::string> ignored;
+                                        strip_all_markers_from_text(pt, ignored);
+                                        if (!ignored.empty()) {
+                                            args->set(pk, std::move(pt));
+                                            out.modified = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -251,7 +265,20 @@ SubagentBridge::PreparedRequest SubagentBridge::prepare_request(
         }
     }
 
-    relax_invoke_subagent_schema(out.body);
+    if (relax_invoke_subagent_schema(gemini_req)) {
+        out.modified = true;
+    }
+    return out;
+}
+
+SubagentBridge::PreparedRequest SubagentBridge::prepare_request(
+    const JsonValue& gemini_req,
+    const Config& cfg,
+    const ModelResolver& resolve_custom_model) {
+
+    JsonValue copy = gemini_req;
+    auto out = prepare_request_in_place(copy, cfg, resolve_custom_model);
+    out.body = std::move(copy);
     return out;
 }
 

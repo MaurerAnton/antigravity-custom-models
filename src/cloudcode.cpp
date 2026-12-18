@@ -547,6 +547,10 @@ void inject_orchestrator_roles_into_aicode_config(JsonValue& doc, const Config& 
     inject_roles_flag_list(flags, cfg, snap);
 }
 
+bool sanitize_cloudcode_json(JsonValue& val) {
+    return sanitize_json_node(val);
+}
+
 SanitizeResult sanitize_cloudcode_request_body(std::string_view raw, std::string_view content_encoding) {
     bool is_gzip = iequals_ascii(trim_ascii(content_encoding), "gzip");
     if (!is_gzip && raw.find("thoughtSignature") == std::string_view::npos &&
@@ -565,7 +569,7 @@ SanitizeResult sanitize_cloudcode_request_body(std::string_view raw, std::string
 
     auto parsed = parse_json(decoded);
     if (!parsed) return SanitizeResult{.body = std::string(raw), .stripped_gzip = false, .modified = false};
-    if (!sanitize_json_node(*parsed)) {
+    if (!sanitize_cloudcode_json(*parsed)) {
         return SanitizeResult{.body = std::string(raw), .stripped_gzip = false, .modified = false};
     }
     return SanitizeResult{.body = parsed->dump(), .stripped_gzip = is_gzip, .modified = true};

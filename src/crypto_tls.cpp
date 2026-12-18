@@ -372,6 +372,7 @@ std::expected<UniqueSslCtx, std::string> create_server_ssl_ctx(const LocalCertPa
     UniqueSslCtx ctx(SSL_CTX_new(TLS_server_method()));
     if (!ctx) return std::unexpected("SSL_CTX_new(TLS_server_method) failed: " + openssl_last_error());
     SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION);
+    SSL_CTX_set_mode(ctx.get(), SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL_CTX_set_alpn_select_cb(ctx.get(), alpn_select_cb, nullptr);
 
     if (SSL_CTX_use_certificate_file(ctx.get(), paths.server_cert.c_str(), SSL_FILETYPE_PEM) != 1) {
@@ -390,6 +391,7 @@ std::expected<UniqueSslCtx, std::string> create_client_ssl_ctx() {
     UniqueSslCtx ctx(SSL_CTX_new(TLS_client_method()));
     if (!ctx) return std::unexpected("SSL_CTX_new(TLS_client_method) failed: " + openssl_last_error());
     SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION);
+    SSL_CTX_set_mode(ctx.get(), SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
     if (SSL_CTX_set_default_verify_paths(ctx.get()) != 1) {
         return std::unexpected("SSL_CTX_set_default_verify_paths failed: " + openssl_last_error());

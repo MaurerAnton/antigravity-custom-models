@@ -26,6 +26,7 @@ public:
         JsonValue body;
         std::string conversation_scope;
         bool is_bridged_subagent = false;
+        bool modified = false;
         std::string forced_model_ref;  // non-empty if child is explicitly bound to a custom model
         std::string subagent_type;     // TypeName from invoke_subagent if known
     };
@@ -41,6 +42,13 @@ public:
     //  - Relaxes invoke_subagent tool schema Model enum so parent models can request custom models by name
     [[nodiscard]] PreparedRequest prepare_request(
         const JsonValue& gemini_req,
+        const Config& cfg,
+        const ModelResolver& resolve_custom_model);
+
+    // Same as prepare_request, mutating gemini_req directly without deep-copying
+    // large inline media/history payloads. Returned PreparedRequest.body is null.
+    [[nodiscard]] PreparedRequest prepare_request_in_place(
+        JsonValue& gemini_req,
         const Config& cfg,
         const ModelResolver& resolve_custom_model);
 
@@ -78,7 +86,7 @@ private:
     std::map<std::string, ScopeBinding> bindings_;
 
     void prune_locked();
-    static void relax_invoke_subagent_schema(JsonValue& gemini_req);
+    static bool relax_invoke_subagent_schema(JsonValue& gemini_req);
     static void strip_all_markers_from_text(std::string& text, std::vector<std::string>& extracted_tokens);
 };
 

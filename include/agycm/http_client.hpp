@@ -16,7 +16,7 @@ namespace agycm {
 struct HttpClientOptions {
     int connect_timeout_sec = 15;
     int read_timeout_sec = 180;
-    std::size_t max_response_bytes = 32u << 20;
+    std::size_t max_response_bytes = 256u << 20;
     bool allow_insecure_lan = false;
     bool verify_tls = true;
     int max_redirects = 3;

@@ -386,4 +386,88 @@ AGYCM_TEST(end_to_end_openai_anthropic_cloudcode_and_force_all_subagents) {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+AGYCM_TEST(gateway_retries_http200_sse_unavailable_and_maps_persistent_to_503) {
+    std::atomic<int> hits{0};
+    std::atomic<bool> always_fail{false};
+
+    MockUpstreamServer mock_oai([&](const HttpRequest&) {
+        int n = ++hits;
+        if (always_fail.load() || n == 1) {
+            return HttpResponse{
+                .status = 200,
+                .headers = {{"Content-Type", "text/event-stream"}},
+                .body = "data: {\"error\":{\"message\":\"The model is unavailable.\"}}\n\n",
+            };
+        }
+        return HttpResponse{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .body =
+                "data: {\"id\":\"chatcmpl-retry-ok\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"RETRY_OK\"}}]}\n\n"
+                "data: {\"id\":\"chatcmpl-retry-ok\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n"
+                "data: [DONE]\n\n",
+        };
+    });
+    mock_oai.start();
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / ("agycm_retry_test_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+
+    Config cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.server.allow_insecure_lan = true;
+    cfg.routing.fallback_enabled = false;
+    cfg.routing.subagents.force_all_subagents = true;
+    cfg.routing.subagents.default_model = "oai/flaky-model";
+
+    ProviderConfig p;
+    p.id = "oai";
+    p.name = "FlakyOAI";
+    p.api = ApiDialect::OpenAIChat;
+    p.base_url = mock_oai.base_url();
+    p.api_key = "sk-test";
+    p.enabled = true;
+    p.models.push_back(ModelConfig{.id = "flaky-model", .name = "Flaky", .enabled = true});
+    cfg.providers.push_back(std::move(p));
+
+    ConfigStore store(tmp_dir / "config.json");
+    REQUIRE(store.save(cfg).has_value());
+
+    GatewayServer server(store);
+    REQUIRE(server.start().has_value());
+    std::string gw = "http://127.0.0.1:" + std::to_string(server.bound_port());
+
+    HttpClient client;
+    HttpClientOptions copts;
+    copts.allow_insecure_lan = true;
+    copts.read_timeout_sec = 30;
+
+    std::string body =
+        R"({"model":"gemini-4-flash","request":{"sessionId":"r1","systemInstruction":{"parts":[{"text":"You are a research subagent."}]},"contents":[{"role":"user","parts":[{"text":"Ping"}]}]}})";
+
+    // 1) Transient HTTP 200 SSE "The model is unavailable." on attempt 1 retries transparently and succeeds on attempt 2
+    auto ok_resp = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                                  {{"Content-Type", "application/json"}}, body, copts);
+    REQUIRE(ok_resp.has_value());
+    REQUIRE_EQ(ok_resp->status, 200);
+    REQUIRE_EQ(hits.load(), 2);
+    REQUIRE(ok_resp->body.find("RETRY_OK") != std::string::npos);
+
+    // 2) Persistent HTTP 200 SSE "The model is unavailable." returns HTTP 503 (never HTTP 200!)
+    hits.store(0);
+    always_fail.store(true);
+    auto err_resp = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                                   {{"Content-Type", "application/json"}}, body, copts);
+    REQUIRE(err_resp.has_value());
+    REQUIRE_EQ(err_resp->status, 503);
+    REQUIRE_EQ(hits.load(), 4);
+    REQUIRE(err_resp->body.find("The model is unavailable.") != std::string::npos);
+    REQUIRE(err_resp->body.find("\"status\":\"UNAVAILABLE\"") != std::string::npos);
+
+    server.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 int main() { return agycm::test::run_all(); }
