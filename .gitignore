@@ -7,3 +7,5 @@ compile_commands.json
 *.so
 *.bak
 .DS_Store
+
+__pycache__/
