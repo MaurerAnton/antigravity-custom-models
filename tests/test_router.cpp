@@ -3,6 +3,11 @@
 #include "agycm/router.hpp"
 #include "test_framework.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <vector>
+
 using namespace agycm;
 
 namespace {
@@ -100,6 +105,125 @@ AGYCM_TEST(circuit_breaker_promotes_healthy_fallback) {
     REQUIRE(plan.has_value());
     REQUIRE_EQ(plan->primary.provider.id, "anthropic");
     REQUIRE_EQ(plan->primary.reason, "breaker-failover");
+}
+
+AGYCM_TEST(insufficient_balance_detection_distinguishes_balance_from_rate_limit) {
+    REQUIRE(is_insufficient_balance_error(402, "Payment Required"));
+    REQUIRE(is_insufficient_balance_error(402, ""));
+    REQUIRE(is_insufficient_balance_error(403, R"({"error":{"message":"Insufficient balance. Please top up your account."}})"));
+    REQUIRE(is_insufficient_balance_error(429, R"({"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}})"));
+    REQUIRE(is_insufficient_balance_error(400, "Account has out of credits; add credits to continue"));
+    // Ordinary transient rate limits or 5xx must NOT trigger permanent balance failover
+    REQUIRE(!is_insufficient_balance_error(429, R"({"error":{"message":"Rate limit exceeded, retry in 2s"}})"));
+    REQUIRE(!is_insufficient_balance_error(503, "Insufficient balance temporary proxy message"));
+    REQUIRE(!is_insufficient_balance_error(200, "insufficient balance"));
+}
+
+AGYCM_TEST(sticky_balance_failover_switches_all_routes_directly_to_koicompute) {
+    Config cfg;
+    cfg.routing.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.fallback_enabled = true;
+    cfg.routing.fallback_order = {"koicompute/deepseek/deepseek-v4.1-flash-1214"};
+    cfg.routing.subagents.force_all_subagents = true;
+    cfg.routing.subagents.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.subagents.default_effort = "max";
+    cfg.routing.cloudcode_quota_fallback = true;
+
+    ProviderConfig ref;
+    ref.id = "refuseless";
+    ref.base_url = "https://api.refuseless.com/v1";
+    ModelConfig rm1{.id = "deepseek-v4.1-flash-1214", .reasoning = true, .supports_images = true};
+    apply_known_model_defaults(ref, rm1);
+    ModelConfig rm2{.id = "deepseek-v4.1-flash-abliterated", .reasoning = true, .supports_images = true};
+    apply_known_model_defaults(ref, rm2);
+    ref.models = {rm1, rm2};
+
+    ProviderConfig koi;
+    koi.id = "koicompute";
+    koi.base_url = "https://api.koicompute.co/v1";
+    ModelConfig km1{.id = "deepseek/deepseek-v4.1-flash-1214", .reasoning = true, .supports_images = true};
+    apply_known_model_defaults(koi, km1);
+    koi.models = {km1};
+
+    cfg.providers = {ref, koi};
+    ModelIndex idx(cfg);
+    RequestGuard guard(32, 300);
+
+    guard.mark_balance_exhausted("refuseless", "HTTP 402: insufficient balance",
+                                 "koicompute/deepseek/deepseek-v4.1-flash-1214");
+    REQUIRE(!guard.allow_provider("refuseless"));
+    REQUIRE(guard.is_balance_exhausted("refuseless"));
+    REQUIRE(guard.allow_provider("koicompute"));
+
+    // 1. Subagent route switches directly to koicompute with max effort and strips refuseless fallbacks
+    auto sub_plan = resolve_route(cfg, idx, ResolveContext{
+        .requested_model = "gemini-4-neon-xhigh",
+        .signals = RequestSignals{.subagent_mode = "self"},
+    }, &guard);
+    REQUIRE(sub_plan.has_value());
+    REQUIRE_EQ(sub_plan->primary.ref, "koicompute/deepseek/deepseek-v4.1-flash-1214");
+    REQUIRE_EQ(sub_plan->primary.reason, "balance-failover");
+    REQUIRE_EQ(sub_plan->primary.effort_override, "max");
+    REQUIRE_EQ(sub_plan->primary.subagent_mode, "self");
+    REQUIRE(sub_plan->fallbacks.empty());
+
+    // 2. Direct explicit refuseless call switches directly to koicompute
+    auto direct_plan = resolve_route(cfg, idx, ResolveContext{
+        .requested_model = "refuseless/deepseek-v4.1-flash-abliterated",
+    }, &guard);
+    REQUIRE(direct_plan.has_value());
+    REQUIRE_EQ(direct_plan->primary.ref, "koicompute/deepseek/deepseek-v4.1-flash-1214");
+    REQUIRE_EQ(direct_plan->primary.reason, "balance-failover");
+
+    // 3. CloudCode 0%-quota fallback ALSO switches directly to koicompute
+    auto q_plan = resolve_cloudcode_quota_fallback(cfg, idx, ResolveContext{
+        .requested_model = "gemini-4-neon-xhigh",
+    }, &guard);
+    REQUIRE(q_plan.has_value());
+    REQUIRE_EQ(q_plan->primary.ref, "koicompute/deepseek/deepseek-v4.1-flash-1214");
+    REQUIRE_EQ(q_plan->primary.reason, "quota-fallback:balance-failover");
+    REQUIRE_EQ(q_plan->primary.effort_override, "max");
+    REQUIRE(q_plan->fallbacks.empty());
+
+    // Clearing failover restores refuseless
+    guard.clear_balance_exhausted("refuseless");
+    REQUIRE(guard.allow_provider("refuseless"));
+}
+
+AGYCM_TEST(provider_rpm_queue_paces_fifo_and_aborts_on_balance_exhausted) {
+    RequestGuard guard(32, 300);
+
+    // 1. Sliding window pacing (cap 2 per 1-second window): 3rd call must wait >= 900 ms
+    auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(guard.wait_provider_slot("koicompute", 2, nullptr, 1) == SlotWaitStatus::Acquired);
+    REQUIRE(guard.wait_provider_slot("koicompute", 2, nullptr, 1) == SlotWaitStatus::Acquired);
+    REQUIRE(guard.wait_provider_slot("koicompute", 2, nullptr, 1) == SlotWaitStatus::Acquired);
+    auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(dt_ms >= 900);
+
+    auto snaps = guard.queue_snapshot(1);
+    REQUIRE_EQ(snaps.size(), std::size_t{1});
+    REQUIRE_EQ(snaps[0].provider_id, "koicompute");
+    REQUIRE_EQ(snaps[0].max_rpm, 2);
+    REQUIRE(snaps[0].total_waits >= std::uint64_t{1});
+
+    // 2. Queued waiter must wake up IMMEDIATELY with BalanceExhausted when provider runs out of balance!
+    RequestGuard guard2(32, 300);
+    REQUIRE(guard2.wait_provider_slot("koicompute", 1, nullptr, 60) == SlotWaitStatus::Acquired);
+    std::atomic<int> waiter_res{0};
+    auto w0 = std::chrono::steady_clock::now();
+    std::thread waiter([&]() {
+        auto s = guard2.wait_provider_slot("koicompute", 1, nullptr, 60);
+        waiter_res.store(s == SlotWaitStatus::BalanceExhausted ? 1 : 2);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    guard2.mark_balance_exhausted("koicompute", "HTTP 402: out of credits");
+    waiter.join();
+    auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - w0).count();
+    REQUIRE_EQ(waiter_res.load(), 1);
+    REQUIRE(wake_ms < 2000);  // woke up immediately instead of waiting 60 s!
 }
 
 int main() { return agycm::test::run_all(); }

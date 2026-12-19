@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -112,7 +113,7 @@ HttpHeaders build_provider_headers(const ProviderConfig& p) {
 }
 
 bool should_fallback_status(const RoutingConfig& rt, int status) {
-    if (status == 0 || status >= 500 || status == 408 || status == 429) return true;
+    if (status == 0 || status >= 500 || status == 402 || status == 408 || status == 429) return true;
     for (const auto& rule : rt.fallback_on_statuses) {
         std::string r = to_lower_ascii(trim_ascii(rule));
         if (r == "any") return true;
@@ -534,7 +535,8 @@ GatewayServer::GatewayServer(ConfigStore& store, std::filesystem::path certs_dir
     : store_(store),
       certs_dir_(std::move(certs_dir)),
       guard_(store.get().server.max_concurrent, store.get().server.max_rpm),
-      started_at_(std::chrono::steady_clock::now()) {
+      started_at_(std::chrono::steady_clock::now()),
+      metrics_started_at_(started_at_) {
     store_.on_change([this](const Config& next) {
         guard_.update_limits(next.server.max_concurrent, next.server.max_rpm);
     });
@@ -857,6 +859,38 @@ void GatewayServer::serve_http1_stream(int fd, SSL* ssl) {
     }
 }
 
+void GatewayServer::record_logical_request(bool is_subagent) {
+    std::scoped_lock lk(telemetry_mu_);
+    const auto now = std::chrono::steady_clock::now();
+    const auto cutoff = now - std::chrono::hours(1);
+    ++logical_total_requests_;
+    total_req_times_.push_back(now);
+    while (!total_req_times_.empty() && total_req_times_.front() < cutoff) {
+        total_req_times_.pop_front();
+    }
+    if (is_subagent) {
+        ++logical_subagent_requests_;
+        subagent_req_times_.push_back(now);
+        while (!subagent_req_times_.empty() && subagent_req_times_.front() < cutoff) {
+            subagent_req_times_.pop_front();
+        }
+    }
+}
+
+void GatewayServer::record_provider_served(std::string_view provider_id) {
+    if (provider_id.empty()) return;
+    std::scoped_lock lk(telemetry_mu_);
+    const auto now = std::chrono::steady_clock::now();
+    const auto cutoff = now - std::chrono::hours(1);
+    auto key = std::string(provider_id);
+    ++provider_req_counts_[key];
+    auto& q = provider_req_times_[key];
+    q.push_back(now);
+    while (!q.empty() && q.front() < cutoff) {
+        q.pop_front();
+    }
+}
+
 void GatewayServer::record_event(TelemetryEvent ev) {
     std::scoped_lock lk(telemetry_mu_);
     ++total_requests_;
@@ -965,15 +999,68 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
 
     if (api_path == "/api/v1/overview" && req.method == "GET") {
         Config cfg = store_.get();
-        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::steady_clock::now() - started_at_).count();
+        const auto now_steady = std::chrono::steady_clock::now();
+        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now_steady - started_at_).count();
+
+        auto round2 = [](double v) -> double {
+            return std::round(v * 100.0) / 100.0;
+        };
+        auto build_rpm_json = [&](const std::deque<std::chrono::steady_clock::time_point>& q,
+                                  std::uint64_t cumulative_count,
+                                  double elapsed_sec) -> JsonValue {
+            std::size_t c1 = 0, c5 = 0, c15 = 0, c60 = 0;
+            for (auto it = q.rbegin(); it != q.rend(); ++it) {
+                const double age_s = std::chrono::duration<double>(now_steady - *it).count();
+                if (age_s <= 60.0) ++c1;
+                if (age_s <= 300.0) ++c5;
+                if (age_s <= 900.0) ++c15;
+                if (age_s <= 3600.0) ++c60;
+                else break;
+            }
+            auto rate_for = [&](std::size_t count, double win_sec) -> double {
+                if (count == 0 || elapsed_sec <= 0.0) return 0.0;
+                double eff_min = std::max(1.0, std::min(elapsed_sec, win_sec)) / 60.0;
+                return round2(static_cast<double>(count) / eff_min);
+            };
+            double session_avg = (cumulative_count == 0 || elapsed_sec <= 0.0)
+                                     ? 0.0
+                                     : round2(static_cast<double>(cumulative_count) / (std::max(1.0, elapsed_sec) / 60.0));
+            return JsonValue::object({
+                {"last1m", rate_for(c1, 60.0)},
+                {"last5m", rate_for(c5, 300.0)},
+                {"last15m", rate_for(c15, 900.0)},
+                {"last60m", rate_for(c60, 3600.0)},
+                {"sessionAvg", session_avg},
+                {"last1mCount", static_cast<std::int64_t>(c1)},
+                {"last5mCount", static_cast<std::int64_t>(c5)},
+                {"last15mCount", static_cast<std::int64_t>(c15)},
+                {"last60mCount", static_cast<std::int64_t>(c60)},
+                {"totalCount", static_cast<std::int64_t>(cumulative_count)},
+                {"windowSec", round2(elapsed_sec)},
+            });
+        };
+
         JsonArray recent;
-        std::uint64_t total = 0, sub_total = 0, pass_total = 0;
+        std::uint64_t total = 0, sub_total = 0, pass_total = 0, quota_fb_total = 0, bal_fb_total = 0;
+        JsonValue subagent_rpm = JsonValue::object();
+        JsonValue total_rpm = JsonValue::object();
+        JsonValue provider_stats = JsonValue::object();
         {
             std::scoped_lock lk(telemetry_mu_);
+            const double metrics_elapsed = std::chrono::duration<double>(now_steady - metrics_started_at_).count();
             total = total_requests_;
             sub_total = subagent_requests_;
             pass_total = passthrough_requests_;
+            quota_fb_total = quota_fallback_requests_;
+            bal_fb_total = balance_failover_requests_;
+            subagent_rpm = build_rpm_json(subagent_req_times_, logical_subagent_requests_, metrics_elapsed);
+            total_rpm = build_rpm_json(total_req_times_, logical_total_requests_, metrics_elapsed);
+            for (const auto& [pid, cnt] : provider_req_counts_) {
+                auto qit = provider_req_times_.find(pid);
+                if (qit != provider_req_times_.end()) {
+                    provider_stats.set(pid, build_rpm_json(qit->second, cnt, metrics_elapsed));
+                }
+            }
             for (const auto& ev : recent_events_) {
                 recent.push_back(JsonValue::object({
                     {"id", ev.id},
@@ -994,6 +1081,47 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
                 }));
             }
         }
+
+        auto bal_states = guard_.balance_exhausted_snapshot();
+        JsonArray exhausted_arr;
+        for (const auto& st : bal_states) {
+            exhausted_arr.push_back(JsonValue::object({
+                {"providerId", st.provider_id},
+                {"error", st.error},
+                {"switchedToRef", st.switched_to_ref},
+                {"triggeredAtMs", st.triggered_at_ms},
+            }));
+        }
+        JsonValue balance_failover = JsonValue::object({
+            {"active", !bal_states.empty()},
+            {"failoverRequests", static_cast<std::int64_t>(bal_fb_total)},
+            {"exhaustedProviders", std::move(exhausted_arr)},
+        });
+
+        JsonValue provider_queues = JsonValue::object();
+        auto q_snaps = guard_.queue_snapshot();
+        for (const auto& qs : q_snaps) {
+            provider_queues.set(qs.provider_id, JsonValue::object({
+                {"maxRpm", qs.max_rpm},
+                {"windowCount", qs.window_count},
+                {"queued", qs.queued},
+                {"totalWaits", static_cast<std::int64_t>(qs.total_waits)},
+                {"avgWaitMs", qs.avg_wait_ms},
+            }));
+        }
+        // Also surface configured maxRpm for providers that have not dispatched yet
+        for (const auto& p : cfg.providers) {
+            if (p.max_rpm > 0 && !provider_queues.contains(p.id)) {
+                provider_queues.set(p.id, JsonValue::object({
+                    {"maxRpm", p.max_rpm},
+                    {"windowCount", 0},
+                    {"queued", 0},
+                    {"totalWaits", std::int64_t{0}},
+                    {"avgWaitMs", std::int64_t{0}},
+                }));
+            }
+        }
+
         write_json_resp(writer, 200, JsonValue::object({
             {"ok", true},
             {"version", std::string(kAppVersion)},
@@ -1002,6 +1130,14 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
             {"totalRequests", static_cast<std::int64_t>(total)},
             {"subagentRequests", static_cast<std::int64_t>(sub_total)},
             {"passthroughRequests", static_cast<std::int64_t>(pass_total)},
+            {"quotaFallbackRequests", static_cast<std::int64_t>(quota_fb_total)},
+            {"balanceFailoverRequests", static_cast<std::int64_t>(bal_fb_total)},
+            {"subagentRpm", std::move(subagent_rpm)},
+            {"totalRpm", std::move(total_rpm)},
+            {"providerStats", std::move(provider_stats)},
+            {"providerQueues", std::move(provider_queues)},
+            {"balanceFailover", std::move(balance_failover)},
+            {"cloudcodeQuotaFallback", cfg.routing.cloudcode_quota_fallback},
             {"forceAllSubagents", cfg.routing.subagents.force_all_subagents},
             {"defaultSubagentModel", cfg.routing.subagents.default_model},
             {"recent", std::move(recent)},
@@ -1028,6 +1164,7 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
                 {"reasoning", pr.reasoning},
                 {"supportsImages", pr.supports_images},
                 {"preserveReasoning", pr.preserve_reasoning},
+                {"defaultMaxRpm", pr.default_max_rpm},
                 {"efforts", std::move(effs)},
             }));
         }
@@ -1145,16 +1282,29 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
 
     if (api_path == "/api/v1/metrics/reset" && req.method == "POST") {
         std::scoped_lock lk(telemetry_mu_);
+        metrics_started_at_ = std::chrono::steady_clock::now();
         total_requests_ = 0;
         subagent_requests_ = 0;
+        logical_total_requests_ = 0;
+        logical_subagent_requests_ = 0;
         passthrough_requests_ = 0;
+        quota_fallback_requests_ = 0;
+        balance_failover_requests_ = 0;
+        total_req_times_.clear();
+        subagent_req_times_.clear();
+        provider_req_counts_.clear();
+        provider_req_times_.clear();
         recent_events_.clear();
         write_json_resp(writer, 200, JsonValue::object({{"ok", true}}));
         return;
     }
 
-    if (api_path == "/api/v1/breaker/reset" && req.method == "POST") {
+    if ((api_path == "/api/v1/breaker/reset" || api_path == "/api/v1/failover/reset") && req.method == "POST") {
         guard_.reset_breakers();
+        {
+            std::scoped_lock lk(upstream_mu_);
+            quota_cooldown_until_.clear();
+        }
         write_json_resp(writer, 200, JsonValue::object({{"ok", true}}));
         return;
     }
@@ -1216,7 +1366,50 @@ void GatewayServer::handle_gemini_proxy(const HttpRequest& req, StreamWriter& wr
         std::string api_key = get_header(req.headers, "x-goog-api-key");
         if (api_key.empty()) api_key = get_query_param(req.query, "key");
         if (!api_key.empty() && api_key != kLocalApiKeySentinel) {
-            proxy_upstream_passthrough(req, {gemini_upstream()}, {}, false, {}, writer);
+            ResolveContext qctx{
+                .requested_model = requested_model,
+                .signals = sig,
+                .is_bridged_subagent = prep.is_bridged_subagent,
+                .bridged_model_ref = prep.forced_model_ref,
+                .bridged_subagent_type = prep.subagent_type,
+            };
+            auto qplan = resolve_cloudcode_quota_fallback(cfg, index, qctx, &guard_);
+            const std::string qkey = "gemini:" + (requested_model.empty() ? std::string("default") : requested_model);
+            bool in_cooldown = false;
+            if (qplan && cfg.routing.cloudcode_quota_cooldown_sec > 0) {
+                std::scoped_lock lk(upstream_mu_);
+                if (auto it = quota_cooldown_until_.find(qkey); it != quota_cooldown_until_.end()) {
+                    if (std::chrono::steady_clock::now() < it->second) in_cooldown = true;
+                    else quota_cooldown_until_.erase(it);
+                }
+            }
+            int aborted_status = 0;
+            if (!in_cooldown) {
+                proxy_upstream_passthrough(req, {gemini_upstream()}, {}, false, {}, writer,
+                                           qplan.has_value(), &aborted_status);
+                if (aborted_status != 429) return;
+                if (cfg.routing.cloudcode_quota_cooldown_sec > 0) {
+                    std::scoped_lock lk(upstream_mu_);
+                    quota_cooldown_until_[qkey] = std::chrono::steady_clock::now() +
+                                                  std::chrono::seconds(cfg.routing.cloudcode_quota_cooldown_sec);
+                }
+            }
+            if (qplan) {
+                auto lease = guard_.acquire();
+                if (!lease) {
+                    write_gemini_error(writer, 429, "[antigravity-custom-models guardrail] " + lease.error());
+                    return;
+                }
+                {
+                    std::scoped_lock lk(telemetry_mu_);
+                    ++quota_fallback_requests_;
+                }
+                bool is_stream = (parsed_path->action == "streamGenerateContent");
+                bool want_sse = iequals_ascii(get_query_param(req.query, "alt"), "sse") ||
+                                (is_stream && get_header(req.headers, "accept").find("text/event-stream") != std::string::npos);
+                execute_custom_plan(cfg, *qplan, prep.body, prep, requested_model, is_stream, want_sse, false, writer);
+                return;
+            }
             return;
         }
     }
@@ -1298,6 +1491,13 @@ void GatewayServer::handle_cloudcode(const HttpRequest& req, StreamWriter& write
         bool strip_enc = false;
         std::function<JsonValue(const JsonValue&)> resp_rewriter;
         bool parsed_ok = false;
+        std::optional<RoutePlan> quota_plan;
+        std::string quota_key;
+        std::string quota_request_json;
+        bool in_quota_cooldown = false;
+        std::string req_model;
+        SubagentBridge::PreparedRequest prep;
+        RequestSignals sig;
 
         if (auto env_json = parse_json(decoded_view); env_json && env_json->is_object()) {
             parsed_ok = true;
@@ -1306,17 +1506,17 @@ void GatewayServer::handle_cloudcode(const HttpRequest& req, StreamWriter& write
             JsonValue* inner = env_json->find("request");
             bool has_wrapper = (inner && inner->is_object());
             JsonValue& gemini_node = has_wrapper ? *inner : *env_json;
-            std::string req_model = env_json->find("model") ? env_json->find("model")->as_string() : "";
+            req_model = env_json->find("model") ? env_json->find("model")->as_string() : "";
 
             auto resolve_fn = [&](std::string_view sel) -> std::optional<std::string> {
                 if (auto t = index.resolve_explicit(sel); t) return t->ref;
                 return std::nullopt;
             };
             const bool bridge_active = cfg.routing.subagents.inject_invoke_subagent_bridge && !index.empty();
-            auto prep = bridge_active
-                            ? subagent_bridge_.prepare_request_in_place(gemini_node, cfg, resolve_fn)
-                            : SubagentBridge::PreparedRequest{};
-            auto sig = extract_request_signals(gemini_node);
+            prep = bridge_active
+                       ? subagent_bridge_.prepare_request_in_place(gemini_node, cfg, resolve_fn)
+                       : SubagentBridge::PreparedRequest{};
+            sig = extract_request_signals(gemini_node);
 
             // Check whether this native CloudCode generation call is a subagent that must be
             // rerouted to a custom OpenAI/Anthropic-compatible model!
@@ -1372,10 +1572,68 @@ void GatewayServer::handle_cloudcode(const HttpRequest& req, StreamWriter& write
                         [&](const JsonValue& g) { return subagent_bridge_.rewrite_response(g, pscope, cfg, rfn); });
                 };
             }
+
+            const bool is_gen = req.path.ends_with(":generateContent") || req.path.ends_with(":streamGenerateContent");
+            if (is_gen && cfg.routing.cloudcode_quota_fallback && !index.empty()) {
+                ResolveContext qctx{
+                    .requested_model = req_model,
+                    .signals = sig,
+                    .is_bridged_subagent = prep.is_bridged_subagent,
+                    .bridged_model_ref = prep.forced_model_ref,
+                    .bridged_subagent_type = prep.subagent_type,
+                };
+                quota_plan = resolve_cloudcode_quota_fallback(cfg, index, qctx, &guard_);
+                if (quota_plan) {
+                    quota_key = "cloudcode:" + (req_model.empty() ? std::string("default") : req_model);
+                    quota_request_json = gemini_node.dump();
+                    if (cfg.routing.cloudcode_quota_cooldown_sec > 0) {
+                        std::scoped_lock lk(upstream_mu_);
+                        if (auto it = quota_cooldown_until_.find(quota_key); it != quota_cooldown_until_.end()) {
+                            if (std::chrono::steady_clock::now() < it->second) in_quota_cooldown = true;
+                            else quota_cooldown_until_.erase(it);
+                        }
+                    }
+                }
+            }
         }
         // env_json & decompressed are now freed before waiting on upstream I/O
         if (parsed_ok) {
-            proxy_upstream_passthrough(req, upstreams, forward_body, strip_enc, resp_rewriter, writer);
+            bool fallback_needed = quota_plan.has_value() && in_quota_cooldown;
+            if (!fallback_needed) {
+                int aborted_status = 0;
+                proxy_upstream_passthrough(req, upstreams, forward_body, strip_enc, resp_rewriter, writer,
+                                           quota_plan.has_value(), &aborted_status);
+                if (aborted_status != 429) return;
+                if (quota_plan) {
+                    if (cfg.routing.cloudcode_quota_cooldown_sec > 0) {
+                        std::scoped_lock lk(upstream_mu_);
+                        quota_cooldown_until_[quota_key] = std::chrono::steady_clock::now() +
+                                                           std::chrono::seconds(cfg.routing.cloudcode_quota_cooldown_sec);
+                    }
+                    fallback_needed = true;
+                }
+            }
+
+            if (fallback_needed && quota_plan) {
+                auto quota_req = parse_json(quota_request_json);
+                if (!quota_req) {
+                    write_gemini_error(writer, 500, "quota fallback request parse failed");
+                    return;
+                }
+                auto lease = guard_.acquire();
+                if (!lease) {
+                    write_gemini_error(writer, 429, "[antigravity-custom-models guardrail] " + lease.error());
+                    return;
+                }
+                {
+                    std::scoped_lock lk(telemetry_mu_);
+                    ++quota_fallback_requests_;
+                }
+                bool is_stream = req.path.ends_with(":streamGenerateContent");
+                bool want_sse = iequals_ascii(get_query_param(req.query, "alt"), "sse") || is_stream;
+                execute_custom_plan(cfg, *quota_plan, *quota_req, prep, req_model, is_stream, want_sse, true, writer);
+                return;
+            }
             return;
         }
     }
@@ -1416,6 +1674,13 @@ void GatewayServer::execute_custom_plan(
     targets.push_back(plan.primary);
     for (const auto& fb : plan.fallbacks) targets.push_back(fb);
 
+    const bool logical_is_subagent = !plan.primary.subagent_mode.empty();
+    record_logical_request(logical_is_subagent);
+
+    const bool started_via_balance_failover =
+        plan.primary.reason == "balance-failover" || plan.primary.reason == "quota-fallback:balance-failover";
+    std::vector<std::string> balance_failed_providers;
+
     std::string req_id = random_hex(8);
     auto start_steady = std::chrono::steady_clock::now();
     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1443,17 +1708,20 @@ void GatewayServer::execute_custom_plan(
         if (writer.cancelled && writer.cancelled->load()) return;
         if (idx > 0 && !guard_.allow_provider(target.provider.id)) continue;
 
-        const int max_attempts = (idx == 0) ? 4 : 2;
         ProviderAttemptResult res;
         long long latency = 0;
-
-        for (int attempt = 1; attempt <= max_attempts; ++attempt) {
+        int max_attempts = (idx == 0) ? 4 : 2;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
             if (writer.cancelled && writer.cancelled->load()) return;
-            if (attempt > 1) {
-                int backoff_ms = 350 * (1 << (attempt - 2));
-                if (backoff_ms > 2500) backoff_ms = 2500;
-                sleep_cancelable_ms(backoff_ms);
-                if (writer.cancelled && writer.cancelled->load()) return;
+            if (target.provider.max_rpm > 0) {
+                auto slot = guard_.wait_provider_slot(target.provider.id, target.provider.max_rpm, writer.cancelled);
+                if (slot == SlotWaitStatus::Cancelled) return;
+                if (slot == SlotWaitStatus::BalanceExhausted) {
+                    res = ProviderAttemptResult{};
+                    res.status = 402;
+                    res.error = "provider balance exhausted while queued";
+                    break;
+                }
             }
 
             res = call_provider_target(
@@ -1463,37 +1731,92 @@ void GatewayServer::execute_custom_plan(
             latency = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - start_steady).count();
 
-            if (res.error.empty()) {
-                guard_.record_success(target.provider.id);
-                record_event(TelemetryEvent{
-                    .id = req_id,
-                    .timestamp_ms = now_ms,
-                    .requested_model = std::string(requested_model),
-                    .target_ref = target.ref,
-                    .provider_id = target.provider.id,
-                    .route_reason = target.reason,
-                    .subagent_mode = target.subagent_mode,
-                    .via_cloudcode = cloud_envelope,
-                    .stream = is_stream,
-                    .status = res.status > 0 ? res.status : 200,
-                    .input_tokens = res.usage.input_tokens,
-                    .output_tokens = res.usage.output_tokens,
-                    .cache_read_tokens = res.usage.cache_read_tokens,
-                    .latency_ms = latency,
-                });
-                return;
-            }
+            if (res.error.empty()) break;
 
-            if (res.stream_committed || !is_transient_retryable(res.status)) {
+            const bool bal = is_insufficient_balance_error(res.status, res.error);
+            const bool rate_limited = (res.status == 429 && !res.stream_committed && !bal);
+            const bool transient_pre_commit =
+                !res.stream_committed && !bal && is_transient_retryable(res.status);
+
+            // On upstream 429 (e.g. koi "Too many Stream requests. Slow down and retry shortly."),
+            // retry on the SAME provider with gentle jittered exponential backoff before failing over.
+            if (rate_limited) {
+                max_attempts = 8;
+                if (attempt + 1 < max_attempts) {
+                    const int base_ms = std::min(6500, 1200 + attempt * 900);
+                    const int jitter_ms = static_cast<int>((std::hash<std::string>{}(req_id) >> (attempt * 3)) % 600);
+                    sleep_cancelable_ms(base_ms + jitter_ms);
+                    if (writer.cancelled && writer.cancelled->load()) return;
+                    continue;
+                }
                 break;
             }
+
+            // Retry transient pre-commit HTTP 5xx / connection blips (e.g. Koi 503 model_unavailable)
+            // several times with exponential jittered backoff before failing over.
+            const bool upstream_http_5xx =
+                transient_pre_commit && (res.status == 0 || res.status >= 500 || res.error.starts_with("upstream HTTP "));
+            if (upstream_http_5xx && idx == 0) {
+                max_attempts = 4;
+                if (attempt + 1 < max_attempts) {
+                    const int base_ms = 900 + attempt * 1400;
+                    const int jitter_ms = static_cast<int>((std::hash<std::string>{}(req_id) >> (attempt * 3 + 1)) % 500);
+                    sleep_cancelable_ms(base_ms + jitter_ms);
+                    if (writer.cancelled && writer.cancelled->load()) return;
+                    continue;
+                }
+                break;
+            }
+            if (attempt + 1 < max_attempts && transient_pre_commit) {
+                sleep_cancelable_ms(600);
+                if (writer.cancelled && writer.cancelled->load()) return;
+                continue;
+            }
+            break;
+        }
+
+        if (res.error.empty()) {
+            guard_.record_success(target.provider.id);
+            record_provider_served(target.provider.id);
+            std::string route_reason = target.reason;
+            if (!balance_failed_providers.empty()) {
+                for (const auto& fp : balance_failed_providers) {
+                    guard_.set_balance_switched_to(fp, target.ref);
+                }
+                route_reason = "balance-failover";
+            }
+            if (started_via_balance_failover || !balance_failed_providers.empty()) {
+                std::scoped_lock lk(telemetry_mu_);
+                ++balance_failover_requests_;
+            }
+            record_event(TelemetryEvent{
+                .id = req_id,
+                .timestamp_ms = now_ms,
+                .requested_model = std::string(requested_model),
+                .target_ref = target.ref,
+                .provider_id = target.provider.id,
+                .route_reason = std::move(route_reason),
+                .subagent_mode = target.subagent_mode,
+                .via_cloudcode = cloud_envelope,
+                .stream = is_stream,
+                .status = res.status > 0 ? res.status : 200,
+                .input_tokens = res.usage.input_tokens,
+                .output_tokens = res.usage.output_tokens,
+                .cache_read_tokens = res.usage.cache_read_tokens,
+                .latency_ms = latency,
+            });
+            return;
         }
 
         std::string safe_err = redact_secret(res.error, target.provider);
         last_status = (res.status > 0 && !(res.status >= 200 && res.status < 300)) ? res.status : 503;
         last_error = safe_err;
 
-        if (last_status == 0 || last_status >= 500 || last_status == 429) {
+        const bool balance_exhausted = is_insufficient_balance_error(res.status, safe_err);
+        if (balance_exhausted) {
+            guard_.mark_balance_exhausted(target.provider.id, safe_err);
+            balance_failed_providers.push_back(target.provider.id);
+        } else if (res.status == 0 || res.status == 429 || res.status >= 500) {
             guard_.record_failure(target.provider.id, safe_err);
         } else {
             guard_.record_neutral(target.provider.id);
@@ -1515,7 +1838,7 @@ void GatewayServer::execute_custom_plan(
         });
 
         if (res.stream_committed) return;
-        if (!should_fallback_status(cfg.routing, last_status)) break;
+        if (!balance_exhausted && !should_fallback_status(cfg.routing, last_status)) break;
     }
 
     write_gemini_error(writer, last_status, last_error);
@@ -1543,6 +1866,7 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
         .skip_cache = target.skip_cache,
         .approx_input_tokens = approx_input_tokens,
         .replay_cache = &replay_cache_,
+        .prompt_cache_key = prep.conversation_scope,
     };
 
     std::string body_str;
@@ -1753,9 +2077,17 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
     if (!stream_err.empty()) {
         res.error = stream_err;
         if (!res.stream_committed && res.status >= 200 && res.status < 300) {
+            // Upstream sent HTTP 200 SSE headers then returned an in-stream error payload
+            // (e.g. "The model is unavailable." or balance/rate-limit) before emitting any
+            // content chunks. Normalize to a retryable/failover HTTP status instead of
+            // returning a bogus HTTP 200 error downstream.
             std::string low = to_lower_ascii(stream_err);
-            if (low.find("rate") != std::string::npos || low.find("429") != std::string::npos ||
-                low.find("quota") != std::string::npos || low.find("too many") != std::string::npos) {
+            if (is_insufficient_balance_error(0, stream_err)) {
+                res.status = 402;
+            } else if (low.find("rate") != std::string::npos ||
+                       low.find("too many") != std::string::npos ||
+                       low.find("429") != std::string::npos ||
+                       low.find("quota") != std::string::npos) {
                 res.status = 429;
             } else {
                 res.status = 503;
@@ -1848,7 +2180,11 @@ void GatewayServer::proxy_upstream_passthrough(
     std::string_view override_body,
     bool strip_content_encoding,
     const std::function<JsonValue(const JsonValue&)>& rewrite_json_payload,
-    StreamWriter& writer) {
+    StreamWriter& writer,
+    bool abort_on_quota_exhausted,
+    int* out_aborted_status) {
+
+    if (out_aborted_status) *out_aborted_status = 0;
 
     {
         std::scoped_lock lk(telemetry_mu_);
@@ -1876,6 +2212,7 @@ void GatewayServer::proxy_upstream_passthrough(
     for (std::size_t i = 0; i < upstreams.size(); ++i) {
         std::string url = join_url_path(upstreams[i], req.target);
         bool retry_next = false;
+        bool aborted_quota = false;
         bool headers_sent = false;
         bool is_sse_rewrite = false;
         bool is_json_rewrite = false;
@@ -1892,6 +2229,10 @@ void GatewayServer::proxy_upstream_passthrough(
                 if (i + 1 < upstreams.size() &&
                     (m.status == 401 || m.status == 403 || m.status == 404 || m.status == 429 || m.status >= 500)) {
                     retry_next = true;
+                    return false;
+                }
+                if (abort_on_quota_exhausted && m.status == 429) {
+                    aborted_quota = true;
                     return false;
                 }
                 std::string ct = to_lower_ascii(get_header(m.headers, "content-type"));
@@ -1941,6 +2282,10 @@ void GatewayServer::proxy_upstream_passthrough(
             copts, writer.cancelled);
 
         if (retry_next) continue;
+        if (aborted_quota) {
+            if (out_aborted_status) *out_aborted_status = resp_status;
+            return;
+        }
         if (!meta) {
             last_err = meta.error();
             if (headers_sent) {

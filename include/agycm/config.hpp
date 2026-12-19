@@ -70,6 +70,7 @@ struct ProviderConfig {
     std::string api_key_env;
     bool enabled = true;
     bool preserve_reasoning = false;
+    int max_rpm = 0;  // 0 = unlimited; >0 enables FIFO sliding-window pacing queue per provider
     std::map<std::string, std::string> custom_headers;
     std::vector<ModelConfig> models;
 
@@ -77,6 +78,8 @@ struct ProviderConfig {
     [[nodiscard]] bool is_official_anthropic() const;
     [[nodiscard]] bool is_official_openai() const;
     [[nodiscard]] bool is_deepseek() const;
+    [[nodiscard]] bool is_refuseless() const;
+    [[nodiscard]] bool is_koicompute() const;
 };
 
 struct SubagentRouteEntry {
@@ -108,6 +111,10 @@ struct RoutingConfig {
     bool fallback_enabled = true;
     std::vector<std::string> fallback_order;
     std::vector<std::string> fallback_on_statuses;
+    bool cloudcode_quota_fallback = true;
+    std::string cloudcode_quota_fallback_model;
+    std::string cloudcode_quota_fallback_effort;
+    int cloudcode_quota_cooldown_sec = 300;
     SubagentRoutingConfig subagents;
 };
 
@@ -154,6 +161,7 @@ struct ProviderPreset {
     bool supports_images = false;
     bool preserve_reasoning = false;
     std::vector<std::string> efforts;
+    int default_max_rpm = 0;
 };
 
 [[nodiscard]] std::vector<ProviderPreset> builtin_presets();

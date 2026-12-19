@@ -315,4 +315,151 @@ AGYCM_TEST(cloudcode_protobuf_integer_tool_schema_normalization) {
     REQUIRE_EQ(params["required"].size(), 2u);  // MissingGhost filtered out
 }
 
+AGYCM_TEST(refuseless_docs_limits_max_reasoning_and_vision) {
+    ProviderConfig prov;
+    prov.id = "refuseless";
+    prov.api = ApiDialect::OpenAIChat;
+    prov.base_url = "https://api.refuseless.com/v1";
+    REQUIRE(prov.is_refuseless());
+    REQUIRE(!prov.is_deepseek());
+
+    ModelConfig m1214;
+    m1214.id = "deepseek-v4.1-flash-1214";
+    apply_known_model_defaults(prov, m1214);
+    REQUIRE_EQ(m1214.context_window, 1048576);
+    REQUIRE_EQ(m1214.max_output_tokens, 131072);
+    REQUIRE_EQ(m1214.default_max_output, 131072);
+    REQUIRE(m1214.reasoning);
+    REQUIRE(m1214.supports_images);
+    REQUIRE_EQ(m1214.thinking.default_level, "max");
+
+    ModelConfig mabl;
+    mabl.id = "deepseek-v4.1-flash-abliterated";
+    apply_known_model_defaults(prov, mabl);
+    REQUIRE_EQ(mabl.context_window, 1048576);
+    REQUIRE_EQ(mabl.max_output_tokens, 131072);
+    REQUIRE_EQ(mabl.thinking.default_level, "max");
+    REQUIRE(mabl.supports_images);
+
+    // 1. OpenAI Chat: max_tokens=131072, default reasoning_effort=max (not downgraded to high),
+    // no extra DeepSeek `thinking` field, reasoning_content preserved, prompt_cache_key forwarded.
+    TranslateOptions opts;
+    opts.provider = prov;
+    opts.model = m1214;
+    opts.stream = true;
+    opts.prompt_cache_key = "cascade:abc123";
+
+    auto req_max = gemini_to_openai_chat(sample_gemini_req(), opts);
+    REQUIRE(req_max.has_value());
+    REQUIRE(!req_max->contains("max_completion_tokens"));
+    REQUIRE(!req_max->contains("thinking"));
+    REQUIRE_EQ((*req_max)["max_tokens"].as_int(), 131072);
+    REQUIRE_EQ((*req_max)["reasoning_effort"].as_string(), "max");
+    REQUIRE_EQ((*req_max)["prompt_cache_key"].as_string(), "cascade:abc123");
+
+    bool saw_rc = false;
+    for (const auto& m : (*req_max)["messages"].as_array()) {
+        if (m["role"].as_string() == "assistant") {
+            REQUIRE_EQ(m["reasoning_content"].as_string(), "Thinking about reading...");
+            saw_rc = true;
+        }
+    }
+    REQUIRE(saw_rc);
+
+    // Off and minimal mappings
+    opts.effort_override = "off";
+    auto req_off = gemini_to_openai_chat(sample_gemini_req(), opts);
+    REQUIRE(req_off.has_value());
+    REQUIRE_EQ((*req_off)["reasoning_effort"].as_string(), "off");
+
+    opts.effort_override = "minimal";
+    auto req_min = gemini_to_openai_chat(sample_gemini_req(), opts);
+    REQUIRE(req_min.has_value());
+    REQUIRE_EQ((*req_min)["reasoning_effort"].as_string(), "low");
+
+    // Remote image URL in fileData must not be sent as image_url on Refuseless (returns 400);
+    // inline base64 data URLs remain supported.
+    JsonValue img_req = JsonValue::object({
+        {"contents", JsonValue::array({
+            JsonValue::object({
+                {"role", "user"},
+                {"parts", JsonValue::array({
+                    JsonValue::object({{"inlineData", JsonValue::object({{"mimeType", "image/png"}, {"data", "iVBORw=="}})}}),
+                    JsonValue::object({{"fileData", JsonValue::object({{"mimeType", "image/png"}, {"fileUri", "https://example.com/a.png"}})}}),
+                })},
+            }),
+        })},
+    });
+    opts.effort_override = "";
+    auto req_img = gemini_to_openai_chat(img_req, opts);
+    REQUIRE(req_img.has_value());
+    const auto& ucontent = (*req_img)["messages"].as_array()[0]["content"].as_array();
+    REQUIRE_EQ(ucontent.size(), 2u);
+    REQUIRE_EQ(ucontent[0]["type"].as_string(), "image_url");
+    REQUIRE(ucontent[0]["image_url"]["url"].as_string().starts_with("data:image/png;base64,"));
+    REQUIRE_EQ(ucontent[1]["type"].as_string(), "text");
+
+    // 2. Streaming reasoning_tokens capture
+    OpenAIChatStreamTranslator tr("refuseless/deepseek-v4.1-flash-1214");
+    std::vector<JsonValue> chunks;
+    auto emit = [&](const JsonValue& c) { chunks.push_back(c); };
+    REQUIRE(tr.on_sse_event({"", R"({"id":"c1","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens_details":{"reasoning_tokens":18}}})"}, emit).has_value());
+    REQUIRE(tr.on_sse_event({"", "[DONE]"}, emit).has_value());
+    REQUIRE_EQ(tr.usage().thought_tokens, 18);
+    REQUIRE_EQ(tr.usage().cache_read_tokens, 10);
+
+    // 3. Responses API & Anthropic Messages API on Refuseless
+    opts.provider.api = ApiDialect::OpenAIResponses;
+    auto req_resp = gemini_to_openai_responses(sample_gemini_req(), opts);
+    REQUIRE(req_resp.has_value());
+    REQUIRE_EQ((*req_resp)["reasoning"]["effort"].as_string(), "max");
+
+    opts.provider.api = ApiDialect::AnthropicMessages;
+    auto req_anth = gemini_to_anthropic(sample_gemini_req(), opts);
+    REQUIRE(req_anth.has_value());
+    REQUIRE_EQ((*req_anth)["output_config"]["effort"].as_string(), "max");
+
+    AnthropicStreamTranslator atr("refuseless/deepseek-v4.1-flash-1214");
+    std::vector<JsonValue> achunks;
+    auto aemit = [&](const JsonValue& c) { achunks.push_back(c); };
+    REQUIRE(atr.on_sse_event({"message_start", R"({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":0}}})"}, aemit).has_value());
+    REQUIRE(atr.on_sse_event({"message_delta", R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":42,"cache_read_input_tokens":12,"output_tokens":9}})"}, aemit).has_value());
+    REQUIRE(atr.on_sse_event({"message_stop", R"({"type":"message_stop"})"}, aemit).has_value());
+    REQUIRE_EQ(atr.usage().input_tokens, 42);
+    REQUIRE_EQ(atr.usage().cache_read_tokens, 12);
+    REQUIRE_EQ(atr.usage().output_tokens, 9);
+}
+
+AGYCM_TEST(koicompute_docs_limits_max_reasoning_and_vision) {
+    ProviderConfig prov;
+    prov.id = "koicompute";
+    prov.api = ApiDialect::OpenAIChat;
+    prov.base_url = "https://api.koicompute.co/v1";
+    REQUIRE(prov.is_koicompute());
+
+    ModelConfig mc;
+    mc.id = "deepseek/deepseek-v4.1-flash-1214";
+    apply_known_model_defaults(prov, mc);
+    REQUIRE_EQ(mc.context_window, 1048576);
+    REQUIRE_EQ(mc.max_output_tokens, 131072);
+    REQUIRE_EQ(mc.default_max_output, 131072);
+    REQUIRE(mc.reasoning);
+    REQUIRE(mc.supports_images);
+    REQUIRE_EQ(mc.thinking.default_level, "max");
+
+    TranslateOptions opts{
+        .provider = prov,
+        .model = mc,
+        .stream = true,
+        .prompt_cache = true,
+        .prompt_cache_key = "koi-scope-1",
+    };
+    auto req = gemini_to_openai_chat(sample_gemini_req(), opts);
+    REQUIRE(req.has_value());
+    REQUIRE_EQ((*req)["model"].as_string(), "deepseek/deepseek-v4.1-flash-1214");
+    REQUIRE_EQ((*req)["max_tokens"].as_int(), std::int64_t{131072});
+    REQUIRE_EQ((*req)["reasoning_effort"].as_string(), "max");
+    REQUIRE_EQ((*req)["prompt_cache_key"].as_string(), "koi-scope-1");
+}
+
 int main() { return agycm::test::run_all(); }

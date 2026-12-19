@@ -87,11 +87,21 @@ private:
     std::string aicode_override_;
     std::string gemini_override_;
     CatalogSnapshot catalog_snap_;
+    std::map<std::string, std::chrono::steady_clock::time_point, std::less<>> quota_cooldown_until_;
 
     mutable std::mutex telemetry_mu_;
+    std::chrono::steady_clock::time_point metrics_started_at_;
     std::uint64_t total_requests_ = 0;
     std::uint64_t subagent_requests_ = 0;
+    std::uint64_t logical_total_requests_ = 0;
+    std::uint64_t logical_subagent_requests_ = 0;
     std::uint64_t passthrough_requests_ = 0;
+    std::uint64_t quota_fallback_requests_ = 0;
+    std::uint64_t balance_failover_requests_ = 0;
+    std::deque<std::chrono::steady_clock::time_point> total_req_times_;
+    std::deque<std::chrono::steady_clock::time_point> subagent_req_times_;
+    std::map<std::string, std::uint64_t, std::less<>> provider_req_counts_;
+    std::map<std::string, std::deque<std::chrono::steady_clock::time_point>, std::less<>> provider_req_times_;
     std::deque<TelemetryEvent> recent_events_;
 
     int listen_fd_ = -1;
@@ -106,6 +116,8 @@ private:
     void serve_http1_stream(int fd, SSL* ssl);
     void serve_http2_stream(int fd, SSL* ssl, std::string_view initial_bytes);
 
+    void record_logical_request(bool is_subagent);
+    void record_provider_served(std::string_view provider_id);
     void record_event(TelemetryEvent ev);
 
     // Route handlers
@@ -161,7 +173,9 @@ private:
         std::string_view override_body,
         bool strip_content_encoding,
         const std::function<JsonValue(const JsonValue&)>& rewrite_json_payload,
-        StreamWriter& writer);
+        StreamWriter& writer,
+        bool abort_on_quota_exhausted = false,
+        int* out_aborted_status = nullptr);
 };
 
 }  // namespace agycm

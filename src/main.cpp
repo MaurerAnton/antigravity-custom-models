@@ -10,6 +10,7 @@
 #include <atomic>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <print>
 #include <string>
 #include <string_view>
@@ -35,11 +36,13 @@ Usage:
   agy-custom-models install-plugin [--dir PATH] [--config PATH]
   agy-custom-models presets [--json]
   agy-custom-models add-provider --id ID --api DIALECT --base-url URL
-      [--api-key KEY | --api-key-env VAR] --model MODEL_ID [--name NAME]
-      [--reasoning] [--images] [--sync] [--config PATH]
+      [--api-key KEY | --api-key-env VAR | --api-key-file PATH] --model MODEL_ID [--name NAME]
+      [--context TOKENS] [--max-output TOKENS] [--default-effort LEVEL] [--max-rpm N]
+      [--reasoning] [--images] [--preserve-reasoning] [--sync] [--config PATH]
   agy-custom-models subagents [--force-all on|off] [--model REF] [--effort LEVEL]
       [--mode MODE --mode-model REF] [--cloudcode on|off] [--bridge on|off]
       [--config PATH] [--json]
+  agy-custom-models reset-failover [--config PATH] [--json]
   agy-custom-models status [--config PATH] [--json]
   agy-custom-models doctor [--config PATH] [--json]
   agy-custom-models mcp [--config PATH]
@@ -164,6 +167,7 @@ int main(int argc, char** argv) {
         bool explicit_max_out = false;
         bool explicit_reasoning = false;
         bool explicit_images = false;
+        std::string explicit_default_effort;
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "--id" && i + 1 < args.size()) prov.id = std::string(args[++i]);
             else if (args[i] == "--name" && i + 1 < args.size()) model.name = std::string(args[++i]);
@@ -171,6 +175,16 @@ int main(int argc, char** argv) {
             else if (args[i] == "--base-url" && i + 1 < args.size()) prov.base_url = std::string(args[++i]);
             else if (args[i] == "--api-key" && i + 1 < args.size()) prov.api_key = std::string(args[++i]);
             else if (args[i] == "--api-key-env" && i + 1 < args.size()) prov.api_key_env = std::string(args[++i]);
+            else if (args[i] == "--api-key-file" && i + 1 < args.size()) {
+                std::filesystem::path kf(args[++i]);
+                std::ifstream ifs(kf, std::ios::binary);
+                if (!ifs) {
+                    std::println(stderr, "Error: failed to open api-key-file: {}", kf.string());
+                    return 1;
+                }
+                std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                prov.api_key = agycm::trim_ascii(raw);
+            }
             else if (args[i] == "--model" && i + 1 < args.size()) model.id = std::string(args[++i]);
             else if (args[i] == "--alias" && i + 1 < args.size()) model.alias = std::string(args[++i]);
             else if (args[i] == "--context" && i + 1 < args.size()) {
@@ -178,8 +192,12 @@ int main(int argc, char** argv) {
                 explicit_ctx = true;
             } else if (args[i] == "--max-output" && i + 1 < args.size()) {
                 model.max_output_tokens = std::stoi(std::string(args[++i]));
-                model.default_max_output = std::min(model.max_output_tokens, 65536);
+                model.default_max_output = model.max_output_tokens;
                 explicit_max_out = true;
+            } else if (args[i] == "--default-effort" && i + 1 < args.size()) {
+                explicit_default_effort = agycm::to_lower_ascii(agycm::trim_ascii(args[++i]));
+            } else if (args[i] == "--max-rpm" && i + 1 < args.size()) {
+                prov.max_rpm = std::max(0, std::stoi(std::string(args[++i])));
             } else if (args[i] == "--preserve-reasoning") {
                 prov.preserve_reasoning = true;
             } else if (args[i] == "--reasoning") {
@@ -198,7 +216,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         prov.name = prov.id;
-        if (prov.is_deepseek()) prov.preserve_reasoning = true;
+        if (prov.is_deepseek() || prov.is_refuseless() || prov.is_koicompute()) prov.preserve_reasoning = true;
         if (!model.id.empty()) {
             if (model.name.empty()) model.name = model.id;
             agycm::ModelConfig defaults = model;
@@ -211,6 +229,11 @@ int main(int argc, char** argv) {
             if (!explicit_reasoning) {
                 model.reasoning = defaults.reasoning;
                 model.thinking = defaults.thinking;
+            } else if (!defaults.thinking.efforts.empty()) {
+                model.thinking = defaults.thinking;
+            }
+            if (!explicit_default_effort.empty()) {
+                model.thinking.default_level = explicit_default_effort;
             }
             if (!explicit_images) model.supports_images = defaults.supports_images;
             prov.models.push_back(model);
@@ -222,9 +245,21 @@ int main(int argc, char** argv) {
             if (existing.id == prov.id) {
                 existing.api = prov.api;
                 existing.base_url = prov.base_url;
+                if (prov.preserve_reasoning) existing.preserve_reasoning = true;
+                if (prov.max_rpm > 0) existing.max_rpm = prov.max_rpm;
                 if (!prov.api_key.empty()) existing.api_key = prov.api_key;
                 if (!prov.api_key_env.empty()) existing.api_key_env = prov.api_key_env;
-                if (!model.id.empty()) existing.models.push_back(model);
+                if (!model.id.empty()) {
+                    bool replaced = false;
+                    for (auto& em : existing.models) {
+                        if (em.id == model.id) {
+                            em = model;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) existing.models.push_back(model);
+                }
                 merged = true;
                 break;
             }
@@ -393,6 +428,30 @@ int main(int argc, char** argv) {
         return sync ? 0 : 1;
     }
 
+    if (cmd == "reset-failover") {
+        auto cfg = store.get();
+        agycm::HttpClient client;
+        agycm::HttpClientOptions copts;
+        copts.connect_timeout_sec = 2;
+        copts.read_timeout_sec = 5;
+        auto r = client.request("POST", cfg.endpoint_base() + "/api/v1/failover/reset",
+                                {{"Content-Type", "application/json"}}, "{}", copts);
+        bool ok = r && r->status == 200;
+        if (want_json) {
+            std::println("{}", agycm::JsonValue::object({
+                {"ok", ok},
+                {"endpoint", cfg.endpoint_base()},
+                {"error", ok ? "" : (r ? ("HTTP " + std::to_string(r->status)) : r.error())},
+            }).dump(2));
+        } else if (ok) {
+            std::println("Reset provider circuit breakers & balance failover on {}", cfg.endpoint_base());
+        } else {
+            std::println(stderr, "Failed to reset failover on {}: {}",
+                         cfg.endpoint_base(), r ? ("HTTP " + std::to_string(r->status)) : r.error());
+        }
+        return ok ? 0 : 1;
+    }
+
     if (cmd == "status" || cmd == "doctor") {
         auto cfg = store.get();
         agycm::HttpClient client;
@@ -413,8 +472,12 @@ int main(int argc, char** argv) {
             {"pluginDir", agycm::default_plugin_install_dir().string()},
             {"pluginInstalled", std::filesystem::exists(agycm::default_plugin_install_dir() / "plugin.json")},
         });
+        std::optional<agycm::JsonValue> ov_opt;
         if (online) {
-            if (auto ov = agycm::parse_json(health->body); ov) report.set("overview", *ov);
+            if (auto ov = agycm::parse_json(health->body); ov) {
+                ov_opt = *ov;
+                report.set("overview", *ov);
+            }
         }
         if (want_json) {
             std::println("{}", report.dump(2));
@@ -427,6 +490,37 @@ int main(int argc, char** argv) {
             std::println("Subagents force-all : {} (model: {})",
                          cfg.routing.subagents.force_all_subagents ? "ON" : "OFF",
                          cfg.routing.subagents.default_model.empty() ? "(default)" : cfg.routing.subagents.default_model);
+            if (ov_opt && ov_opt->is_object()) {
+                if (const auto* srpm = ov_opt->find("subagentRpm"); srpm && srpm->is_object()) {
+                    auto d = [&](const char* k) { return srpm->find(k) ? srpm->find(k)->as_double() : 0.0; };
+                    auto n = [&](const char* k) { return srpm->find(k) ? srpm->find(k)->as_int() : std::int64_t{0}; };
+                    std::println("Subagent API req/min: 1m={:.2f} ({}) | 5m={:.2f} ({}) | 15m={:.2f} ({}) | 60m={:.2f} | session avg={:.2f} (total {})",
+                                 d("last1m"), n("last1mCount"), d("last5m"), n("last5mCount"),
+                                 d("last15m"), n("last15mCount"), d("last60m"), d("sessionAvg"), n("totalCount"));
+                }
+                if (const auto* pq = ov_opt->find("providerQueues"); pq && pq->is_object() && !pq->as_object().empty()) {
+                    std::println("Provider RPM queues :");
+                    for (const auto& [pid, qv] : pq->as_object()) {
+                        if (!qv.is_object()) continue;
+                        auto qi = [&](const char* k) { return qv.find(k) ? qv.find(k)->as_int() : std::int64_t{0}; };
+                        std::println("  [{:<12}] {}/{} in 60s window | queued={} | totalWaits={} (avg {} ms)",
+                                     pid, qi("windowCount"), qi("maxRpm"), qi("queued"), qi("totalWaits"), qi("avgWaitMs"));
+                    }
+                }
+                if (const auto* bf = ov_opt->find("balanceFailover"); bf && bf->is_object()) {
+                    bool active = bf->find("active") && bf->find("active")->as_bool();
+                    std::int64_t fb_cnt = bf->find("failoverRequests") ? bf->find("failoverRequests")->as_int() : 0;
+                    std::println("Balance failover    : {} (served {} failover requests)", active ? "ACTIVE" : "standby", fb_cnt);
+                    if (const auto* arr = bf->find("exhaustedProviders"); arr && arr->is_array()) {
+                        for (const auto& item : arr->as_array()) {
+                            if (!item.is_object()) continue;
+                            std::string pid = item.find("providerId") ? item.find("providerId")->as_string() : "";
+                            std::string sw = item.find("switchedToRef") ? item.find("switchedToRef")->as_string() : "";
+                            std::println("  exhausted [{}] -> switched directly to {}", pid, sw.empty() ? "(fallback)" : sw);
+                        }
+                    }
+                }
+            }
         }
         return 0;
     }

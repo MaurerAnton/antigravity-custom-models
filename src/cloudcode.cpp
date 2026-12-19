@@ -519,8 +519,11 @@ CatalogSnapshot inject_custom_models_into_catalog(JsonValue& doc, const Config& 
         for (const auto& pl : plans) {
             if (!pl.model.allows_role("orchestrator")) continue;
             if (std::string slot = alloc.next(); !slot.empty()) {
-                std::string murl = make_safe_model_url(pl.provider.id, pl.model.id, pl.model.reasoning ? "high" : "");
-                JsonValue entry = build_catalog_entry(slot, murl, pl.model, cfg, "Orchestrator", 3);
+                std::string def_eff = pl.model.reasoning
+                                          ? (pl.model.thinking.default_level.empty() ? "high" : to_lower_ascii(pl.model.thinking.default_level))
+                                          : "";
+                std::string murl = make_safe_model_url(pl.provider.id, pl.model.id, def_eff);
+                JsonValue entry = build_catalog_entry(slot, murl, pl.model, cfg, "Orchestrator", thinking_level_num(def_eff));
                 entry.set("recommended", false);
                 models_map.insert_or_assign("gemini-pro-orchestrator", std::move(entry));
                 added_keys.push_back("gemini-pro-orchestrator");

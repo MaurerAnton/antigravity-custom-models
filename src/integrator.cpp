@@ -398,6 +398,7 @@ register('/providers/models', (data) => proxyGateway('/api/v1/providers/models',
 register('/antigravity/sync', (data) => proxyGateway('/api/v1/antigravity/sync', { method: 'POST', body: JSON.stringify(data || {}) }), 'POST');
 register('/metrics/reset', () => proxyGateway('/api/v1/metrics/reset', { method: 'POST', body: '{}' }), 'POST');
 register('/breaker/reset', () => proxyGateway('/api/v1/breaker/reset', { method: 'POST', body: '{}' }), 'POST');
+register('/failover/reset', () => proxyGateway('/api/v1/failover/reset', { method: 'POST', body: '{}' }), 'POST');
 app.run();
 )JS";
 
