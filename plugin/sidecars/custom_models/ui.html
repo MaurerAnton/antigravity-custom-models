@@ -147,6 +147,7 @@
           <option value="low">Low</option>
           <option value="medium">Medium</option>
           <option value="high">High</option>
+          <option value="xhigh">Extra High</option>
           <option value="max">Max</option>
         </select>
       </label>
@@ -445,6 +446,7 @@ function renderSubagents() {
         <option value="low">Low</option>
         <option value="medium">Medium</option>
         <option value="high">High</option>
+        <option value="xhigh">Extra High</option>
         <option value="max">Max</option>
       </select></td>`;
     tbody.appendChild(tr);
@@ -463,6 +465,12 @@ function formatTokens(n) {
   return String(v);
 }
 
+function isRefuselessTarget(provId, baseUrl) {
+  const id = (provId || '').toLowerCase();
+  const url = (baseUrl || '').toLowerCase();
+  return url.includes('refuseless.com') || id === 'refuseless' || id.startsWith('refuseless-') || id.startsWith('refuseless_');
+}
+
 function isDeepSeekTarget(provId, baseUrl, modelId) {
   const id = (provId || '').toLowerCase();
   const url = (baseUrl || '').toLowerCase();
@@ -472,6 +480,28 @@ function isDeepSeekTarget(provId, baseUrl, modelId) {
 
 function knownModelSpec(provId, baseUrl, modelId) {
   const mid = (modelId || '').toLowerCase().trim();
+  if (isRefuselessTarget(provId, baseUrl)) {
+    const isStoryteller = mid === 'gemma-4-26b-storyteller';
+    const maxOut = mid === 'deepseek-v4.1-flash-fast' ? 262144
+      : mid === 'minimax-m3.1-flash' ? 512000
+      : (mid === 'qwen4-35b' || mid === 'qwen4-35b-abliterated') ? 66560
+      : 131072;
+    const wideEfforts = ['deepseek-v4.1-flash-1214', 'deepseek-v4.1-flash-abliterated', 'deepseek-v4.1-flash-abliterated-fast', 'ergo-1.0', 'kimi-k3.1-pro', 'kimi-k3.1-pro-abliterated'].includes(mid);
+    return {
+      contextWindow: isStoryteller ? 262144 : 1048576,
+      maxOutputTokens: maxOut,
+      defaultMaxOutput: maxOut,
+      reasoning: !isStoryteller,
+      supportsImages: mid !== 'glm-5.3-abliterated',
+      preserveReasoning: true,
+      thinking: {
+        mode: isStoryteller ? 'off' : 'enabled',
+        defaultLevel: isStoryteller ? 'off' : 'max',
+        efforts: isStoryteller ? [] : (wideEfforts ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'high', 'max']),
+        budgetTokens: 0
+      }
+    };
+  }
   if (isDeepSeekTarget(provId, baseUrl, mid)) {
     const isPro = mid.includes('v4-pro') || mid === 'deepseek-reasoner';
     return {

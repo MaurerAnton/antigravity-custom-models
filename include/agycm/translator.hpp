@@ -66,6 +66,7 @@ struct TranslateOptions {
     bool skip_cache = false;
     int approx_input_tokens = 0;
     ReplayCache* replay_cache = nullptr;
+    std::string prompt_cache_key;
 };
 
 [[nodiscard]] bool is_placeholder_thought_signature(std::string_view sig);

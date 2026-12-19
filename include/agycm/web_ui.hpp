@@ -155,6 +155,7 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
           <option value="low">Low</option>
           <option value="medium">Medium</option>
           <option value="high">High</option>
+          <option value="xhigh">Extra High</option>
           <option value="max">Max</option>
         </select>
       </label>
@@ -261,8 +262,10 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
 <!-- TAB 3: ACTIVITY & STATUS -->
 <section id="tab-activity" class="hidden">
   <div class="card">
-    <h2>Gateway Status <button type="button" onclick="refreshAll()">Refresh</button></h2>
+    <h2>Gateway Status <div class="row" style="margin:0"><button type="button" onclick="resetFailover()">Reset Failover</button><button type="button" onclick="refreshAll()">Refresh</button></div></h2>
     <div id="statusSummary" class="muted">Loading...</div>
+    <div id="rpmSummary" class="muted" style="margin-top:8px"></div>
+    <div id="failoverSummary" class="muted" style="margin-top:8px"></div>
   </div>
   <div class="card">
     <h2>Recent Custom-Model Requests <button type="button" onclick="resetMetrics()">Reset Stats</button></h2>
@@ -453,6 +456,7 @@ function renderSubagents() {
         <option value="low">Low</option>
         <option value="medium">Medium</option>
         <option value="high">High</option>
+        <option value="xhigh">Extra High</option>
         <option value="max">Max</option>
       </select></td>`;
     tbody.appendChild(tr);
@@ -471,6 +475,19 @@ function formatTokens(n) {
   return String(v);
 }
 
+function isRefuselessTarget(provId, baseUrl) {
+  const id = (provId || '').toLowerCase();
+  const url = (baseUrl || '').toLowerCase();
+  return url.includes('refuseless.com') || id === 'refuseless' || id.startsWith('refuseless-') || id.startsWith('refuseless_');
+}
+
+function isKoicomputeTarget(provId, baseUrl) {
+  const id = (provId || '').toLowerCase();
+  const url = (baseUrl || '').toLowerCase();
+  return url.includes('koicompute.co') || id === 'koicompute' || id === 'koi' ||
+    id.startsWith('koicompute-') || id.startsWith('koicompute_') || id.startsWith('koi-') || id.startsWith('koi_');
+}
+
 function isDeepSeekTarget(provId, baseUrl, modelId) {
   const id = (provId || '').toLowerCase();
   const url = (baseUrl || '').toLowerCase();
@@ -480,6 +497,45 @@ function isDeepSeekTarget(provId, baseUrl, modelId) {
 
 function knownModelSpec(provId, baseUrl, modelId) {
   const mid = (modelId || '').toLowerCase().trim();
+  if (isRefuselessTarget(provId, baseUrl)) {
+    const isStoryteller = mid === 'gemma-4-26b-storyteller';
+    const maxOut = mid === 'deepseek-v4.1-flash-fast' ? 262144
+      : mid === 'minimax-m3.1-flash' ? 512000
+      : (mid === 'qwen4-35b' || mid === 'qwen4-35b-abliterated') ? 66560
+      : 131072;
+    const wideEfforts = ['deepseek-v4.1-flash-1214', 'deepseek-v4.1-flash-abliterated', 'deepseek-v4.1-flash-abliterated-fast', 'ergo-1.0', 'kimi-k3.1-pro', 'kimi-k3.1-pro-abliterated'].includes(mid);
+    return {
+      contextWindow: isStoryteller ? 262144 : 1048576,
+      maxOutputTokens: maxOut,
+      defaultMaxOutput: maxOut,
+      reasoning: !isStoryteller,
+      supportsImages: mid !== 'glm-5.3-abliterated',
+      preserveReasoning: true,
+      thinking: {
+        mode: isStoryteller ? 'off' : 'enabled',
+        defaultLevel: isStoryteller ? 'off' : 'max',
+        efforts: isStoryteller ? [] : (wideEfforts ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'high', 'max']),
+        budgetTokens: 0
+      }
+    };
+  }
+  if (isKoicomputeTarget(provId, baseUrl)) {
+    const is1M = mid === 'z-ai/glm-5.4' || mid === 'z-ai/glm-5.3';
+    return {
+      contextWindow: is1M ? 1000000 : 1048576,
+      maxOutputTokens: 131072,
+      defaultMaxOutput: 131072,
+      reasoning: true,
+      supportsImages: mid !== 'z-ai/glm-5.3',
+      preserveReasoning: true,
+      thinking: {
+        mode: 'enabled',
+        defaultLevel: 'max',
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        budgetTokens: 0
+      }
+    };
+  }
   if (isDeepSeekTarget(provId, baseUrl, mid)) {
     const isPro = mid.includes('v4-pro') || mid === 'deepseek-reasoner';
     return {
@@ -914,6 +970,16 @@ async function resetMetrics() {
   }
 }
 
+async function resetFailover() {
+  try {
+    await apiJson('/failover/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    toast('Cleared provider breakers & balance failover');
+    await refreshOverview();
+  } catch (err) {
+    toast('Failover reset failed: ' + (err?.message || err));
+  }
+}
+
 async function refreshOverview() {
   const { ok, status, data: ov } = await apiJson('/overview');
   const b = document.getElementById('healthBadge');
@@ -922,11 +988,37 @@ async function refreshOverview() {
     b.className = 'badge danger';
     throw new Error(ov.error || ('HTTP ' + status));
   }
-  b.textContent = `Online · ${ov.uptimeSec}s`;
+  const srpm = ov.subagentRpm || {};
+  const rpmTag = typeof srpm.last1m === 'number' ? ` · ${srpm.last1m.toFixed(1)} sub/min` : '';
+  b.textContent = `Online · ${ov.uptimeSec}s${rpmTag}`;
   b.className = 'badge ok';
   const passCount = typeof ov.passthroughRequests === 'number' ? ` · Native passthrough: <strong>${ov.passthroughRequests}</strong>` : '';
   document.getElementById('statusSummary').innerHTML =
     `Endpoint: <code>${esc(ov.endpoint)}</code> · Custom requests: <strong>${ov.totalRequests}</strong> · Subagent requests: <strong>${ov.subagentRequests}</strong>${passCount} · Force-all subagents: <strong>${ov.forceAllSubagents ? 'ON' : 'OFF'}</strong>`;
+  const rpmEl = document.getElementById('rpmSummary');
+  if (rpmEl && typeof srpm.last1m === 'number') {
+    const provs = ov.providerStats || {};
+    const provText = Object.entries(provs).map(([pid, st]) =>
+      `<code>${esc(pid)}</code>: ${st.totalCount} (${Number(st.last1m || 0).toFixed(1)}/m)`).join(' · ');
+    const queues = ov.providerQueues || {};
+    const qText = Object.entries(queues).map(([pid, q]) =>
+      `<code>${esc(pid)}</code> ${q.windowCount}/${q.maxRpm} RPM (queued: <strong>${q.queued}</strong>, waits: ${q.totalWaits})`).join(' · ');
+    rpmEl.innerHTML =
+      `Subagent API avg req/min: 1m <strong>${srpm.last1m.toFixed(2)}</strong> (${srpm.last1mCount || 0}) · 5m <strong>${Number(srpm.last5m || 0).toFixed(2)}</strong> · 15m <strong>${Number(srpm.last15m || 0).toFixed(2)}</strong> · Session avg <strong>${Number(srpm.sessionAvg || 0).toFixed(2)}</strong>` +
+      (provText ? `<br/>Providers served: ${provText}` : '') +
+      (qText ? `<br/>Pacing queues: ${qText}` : '');
+  }
+  const foEl = document.getElementById('failoverSummary');
+  if (foEl) {
+    const bf = ov.balanceFailover || {};
+    if (bf.active) {
+      const items = (bf.exhaustedProviders || []).map(x =>
+        `<code>${esc(x.providerId)}</code> &rarr; <code>${esc(x.switchedToRef || 'fallback')}</code>`).join(', ');
+      foEl.innerHTML = `<span class="badge danger">Balance Failover ACTIVE</span> Switched directly: ${items} (${bf.failoverRequests || 0} failover reqs)`;
+    } else {
+      foEl.innerHTML = `<span class="badge ok">Balance Failover Standby</span> Automatic switch active if primary balance is insufficient.`;
+    }
+  }
   const body = document.getElementById('recentBody');
   body.innerHTML = '';
   const recent = (ov.recent || []).slice().reverse();

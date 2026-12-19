@@ -41,6 +41,11 @@ struct X509Deleter {
 };
 using UniqueX509 = std::unique_ptr<X509, X509Deleter>;
 
+struct X509NameDeleter {
+    void operator()(X509_NAME* n) const noexcept { if (n) X509_NAME_free(n); }
+};
+using UniqueX509Name = std::unique_ptr<X509_NAME, X509NameDeleter>;
+
 struct BioDeleter {
     void operator()(BIO* b) const noexcept { if (b) BIO_free_all(b); }
 };
@@ -292,11 +297,13 @@ std::expected<LocalCertPaths, std::string> ensure_local_certs(const std::filesys
         X509_gmtime_adj(X509_getm_notAfter(ca_cert.get()), 10L * 365 * 24 * 3600);
         X509_set_pubkey(ca_cert.get(), ca_key->get());
 
-        X509_NAME* ca_name = X509_get_subject_name(ca_cert.get());
-        X509_NAME_add_entry_by_txt(ca_name, "CN", MBSTRING_ASC,
+        UniqueX509Name ca_name(X509_NAME_new());
+        if (!ca_name) return std::unexpected("X509_NAME_new failed");
+        X509_NAME_add_entry_by_txt(ca_name.get(), "CN", MBSTRING_ASC,
                                    reinterpret_cast<const unsigned char*>("antigravity-custom-models Local CA"),
                                    -1, -1, 0);
-        X509_set_issuer_name(ca_cert.get(), ca_name);
+        X509_set_subject_name(ca_cert.get(), ca_name.get());
+        X509_set_issuer_name(ca_cert.get(), ca_name.get());
 
         if (!add_x509_ext(ca_cert.get(), ca_cert.get(), NID_basic_constraints, "critical,CA:TRUE,pathlen:0") ||
             !add_x509_ext(ca_cert.get(), ca_cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign") ||
@@ -318,11 +325,13 @@ std::expected<LocalCertPaths, std::string> ensure_local_certs(const std::filesys
         X509_gmtime_adj(X509_getm_notAfter(srv_cert.get()), 825L * 24 * 3600);
         X509_set_pubkey(srv_cert.get(), srv_key->get());
 
-        X509_NAME* srv_name = X509_get_subject_name(srv_cert.get());
-        X509_NAME_add_entry_by_txt(srv_name, "CN", MBSTRING_ASC,
+        UniqueX509Name srv_name(X509_NAME_new());
+        if (!srv_name) return std::unexpected("X509_NAME_new failed for server cert");
+        X509_NAME_add_entry_by_txt(srv_name.get(), "CN", MBSTRING_ASC,
                                    reinterpret_cast<const unsigned char*>("127.0.0.1"),
                                    -1, -1, 0);
-        X509_set_issuer_name(srv_cert.get(), ca_name);
+        X509_set_subject_name(srv_cert.get(), srv_name.get());
+        X509_set_issuer_name(srv_cert.get(), ca_name.get());
 
         if (!add_x509_ext(srv_cert.get(), ca_cert.get(), NID_basic_constraints, "critical,CA:FALSE") ||
             !add_x509_ext(srv_cert.get(), ca_cert.get(), NID_key_usage, "critical,digitalSignature,keyEncipherment") ||

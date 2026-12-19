@@ -515,6 +515,7 @@ std::expected<JsonValue, std::string> gemini_to_anthropic(
 
     bool thinking_active = false;
     const bool is_deepseek = opts.provider.is_deepseek();
+    const bool is_refuseless = opts.provider.is_refuseless();
     if (is_deepseek) {
         std::string eff = resolve_effective_effort(gemini_req, opts);
         bool on = opts.model.reasoning && !iequals_ascii(opts.model.thinking.mode, "off") &&
@@ -526,6 +527,19 @@ std::expected<JsonValue, std::string> gemini_to_anthropic(
             std::string mapped = (eff == "minimal" || eff == "low") ? "low"
                                  : ((eff == "max" || eff == "ultra") ? "max" : "high");
             out.set("thinking", JsonValue::object({{"type", "enabled"}}));
+            out.set("output_config", JsonValue::object({{"effort", mapped}}));
+            thinking_active = true;
+        }
+    } else if (is_refuseless) {
+        std::string eff = resolve_effective_effort(gemini_req, opts);
+        bool on = opts.model.reasoning && !iequals_ascii(opts.model.thinking.mode, "off") &&
+                  eff != "off" && eff != "none";
+        if (!on) {
+            out.set("thinking", JsonValue::object({{"type", "disabled"}}));
+        } else {
+            // Per https://docs.refuseless.com/api/messages: output_config.effort wins over thinking.
+            std::string mapped = (eff == "minimal" || eff == "low") ? "low"
+                                 : ((eff == "xhigh" || eff == "max" || eff == "ultra") ? "max" : "high");
             out.set("output_config", JsonValue::object({{"effort", mapped}}));
             thinking_active = true;
         }
@@ -783,6 +797,15 @@ std::expected<void, std::string> AnthropicStreamTranslator::on_sse_event(
             }
         }
         if (const auto* u = parsed->find("usage"); u && u->is_object()) {
+            if (const auto* inp = u->find("input_tokens"); inp && inp->is_number() && inp->as_int() > 0) {
+                usage_.input_tokens = static_cast<int>(inp->as_int());
+            }
+            if (const auto* cc = u->find("cache_creation_input_tokens"); cc && cc->is_number() && cc->as_int() > 0) {
+                usage_.cache_creation_tokens = static_cast<int>(cc->as_int());
+            }
+            if (const auto* cr = u->find("cache_read_input_tokens"); cr && cr->is_number() && cr->as_int() > 0) {
+                usage_.cache_read_tokens = static_cast<int>(cr->as_int());
+            }
             if (const auto* o = u->find("output_tokens"); o && o->is_number()) {
                 usage_.output_tokens = static_cast<int>(o->as_int());
             }

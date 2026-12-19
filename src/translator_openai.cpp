@@ -502,6 +502,49 @@ std::string map_deepseek_effort(std::string_view eff) {
     return "high";
 }
 
+std::string map_refuseless_effort(std::string_view eff, const std::vector<std::string>& supported) {
+    std::string e = to_lower_ascii(trim_ascii(eff));
+    if (e == "off" || e == "none") return "off";
+    if (e == "minimal") e = "low";
+    else if (e == "ultra") e = "max";
+    if (e.empty()) e = "max";
+
+    if (!supported.empty()) {
+        for (const auto& s : supported) {
+            if (iequals_ascii(s, e)) return to_lower_ascii(trim_ascii(s));
+        }
+        if (e == "medium") {
+            for (const auto& s : supported) {
+                if (iequals_ascii(s, "high")) return "high";
+            }
+        }
+        if (e == "xhigh") {
+            for (const auto& s : supported) {
+                if (iequals_ascii(s, "max")) return "max";
+            }
+        }
+    }
+    if (e == "low") return "low";
+    if (e == "max" || e == "xhigh") return "max";
+    return "high";
+}
+
+bool refuseless_model_supports_off(const ModelConfig& m) {
+    std::string mid = to_lower_ascii(trim_ascii(m.id));
+    if (mid.starts_with("deepseek-") || mid == "gemma-4-26b-storyteller" || mid == "ergo-1.0") return true;
+    for (const auto& e : m.thinking.efforts) {
+        if (iequals_ascii(trim_ascii(e), "off")) return true;
+    }
+    return false;
+}
+
+bool list_contains_effort(const std::vector<std::string>& efforts, std::string_view target) {
+    for (const auto& e : efforts) {
+        if (iequals_ascii(trim_ascii(e), target)) return true;
+    }
+    return false;
+}
+
 // --- OpenAI Chat Completions ---
 
 std::expected<JsonValue, std::string> gemini_to_openai_chat(
@@ -509,7 +552,10 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
     if (!gemini_req.is_object()) return std::unexpected("empty gemini request");
 
     const bool is_deepseek = opts.provider.is_deepseek();
-    const bool preserve_rc = opts.provider.preserve_reasoning || is_deepseek;
+    const bool is_refuseless = opts.provider.is_refuseless();
+    const bool is_koicompute = opts.provider.is_koicompute();
+    const bool is_koi_or_ref = is_refuseless || is_koicompute;
+    const bool preserve_rc = opts.provider.preserve_reasoning || is_deepseek || is_koi_or_ref;
     const std::string eff_raw = resolve_effective_effort(gemini_req, opts);
     const bool thinking_enabled = opts.model.reasoning &&
                                   !iequals_ascii(opts.model.thinking.mode, "off") &&
@@ -518,14 +564,19 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
     JsonValue out = JsonValue::object();
     out.set("model", opts.model.id);
     out.set("stream", opts.stream);
-    // DeepSeek Chat Completions specifies `max_tokens` (1..393216); OpenAI official uses `max_completion_tokens`.
-    if (is_deepseek) {
+    // DeepSeek, Refuseless, and Koi Compute Chat Completions specify `max_tokens`; OpenAI official uses `max_completion_tokens`.
+    if (is_deepseek || is_koi_or_ref) {
         out.set("max_tokens", resolve_max_output_tokens(gemini_req, opts));
     } else {
         out.set("max_completion_tokens", resolve_max_output_tokens(gemini_req, opts));
     }
     if (opts.stream) {
         out.set("stream_options", JsonValue::object({{"include_usage", true}}));
+    }
+    if (is_koi_or_ref && opts.prompt_cache && !opts.skip_cache && !opts.prompt_cache_key.empty()) {
+        std::string key = opts.prompt_cache_key;
+        if (key.size() > 200) key.resize(200);
+        out.set("prompt_cache_key", std::move(key));
     }
 
     JsonArray messages;
@@ -714,7 +765,8 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
                     std::string uri = fdata->find("fileUri") ? trim_ascii(fdata->find("fileUri")->as_string_view()) : "";
                     std::string mime = fdata->find("mimeType") ? trim_ascii(fdata->find("mimeType")->as_string_view()) : "";
                     if (uri.empty()) continue;
-                    if (to_lower_ascii(mime).starts_with("image/") && opts.model.supports_images) {
+                    const bool allow_uri_img = !is_koi_or_ref || to_lower_ascii(uri).starts_with("data:");
+                    if (to_lower_ascii(mime).starts_with("image/") && opts.model.supports_images && allow_uri_img) {
                         user_parts.push_back(JsonValue::object({
                             {"type", "image_url"},
                             {"image_url", JsonValue::object({{"url", uri}})},
@@ -743,9 +795,11 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
                     if (!assistant_text.empty()) msg.set("content", std::move(assistant_text));
                     else msg.set("content", nullptr);
                     // DeepSeek requires `reasoning_content` on ALL assistant turns when `tools` is present in thinking mode.
+                    const bool is_deepseek_model = is_deepseek ||
+                        (is_koi_or_ref && to_lower_ascii(opts.model.id).find("deepseek") != std::string::npos);
                     if (!assistant_reasoning.empty()) {
                         msg.set("reasoning_content", std::move(assistant_reasoning));
-                    } else if (is_deepseek && thinking_enabled && out.contains("tools")) {
+                    } else if (is_deepseek_model && thinking_enabled && out.contains("tools")) {
                         msg.set("reasoning_content", "");
                     }
                     if (!tool_calls.empty()) msg.set("tool_calls", std::move(tool_calls));
@@ -804,11 +858,20 @@ std::expected<JsonValue, std::string> gemini_to_openai_chat(
         } else {
             out.set("thinking", JsonValue::object({{"type", "disabled"}}));
         }
+    } else if (is_koi_or_ref) {
+        if (thinking_enabled) {
+            out.set("reasoning_effort", map_refuseless_effort(eff_raw, opts.model.thinking.efforts));
+        } else if (opts.model.reasoning && refuseless_model_supports_off(opts.model)) {
+            out.set("reasoning_effort", "off");
+        }
     } else if (opts.model.reasoning) {
         std::string eff = eff_raw;
         if (!eff.empty() && eff != "off" && eff != "none") {
             if (eff == "minimal") eff = "low";
-            else if (eff == "xhigh" || eff == "max" || eff == "ultra") eff = "high";
+            else if ((eff == "xhigh" || eff == "max" || eff == "ultra") &&
+                     !list_contains_effort(opts.model.thinking.efforts, eff)) {
+                eff = list_contains_effort(opts.model.thinking.efforts, "max") ? "max" : "high";
+            }
             out.set("reasoning_effort", eff);
         }
     }
@@ -834,6 +897,11 @@ std::expected<std::pair<JsonValue, UsageSnapshot>, std::string> openai_chat_unar
         }
         if (usage.cache_read_tokens == 0 && u->find("prompt_cache_hit_tokens")) {
             usage.cache_read_tokens = static_cast<int>(u->find("prompt_cache_hit_tokens")->as_int());
+        }
+        if (const auto* cdet = u->find("completion_tokens_details"); cdet && cdet->is_object()) {
+            if (const auto* rt = cdet->find("reasoning_tokens"); rt && rt->is_number()) {
+                usage.thought_tokens = static_cast<int>(rt->as_int());
+            }
         }
     }
 
@@ -944,6 +1012,11 @@ std::expected<void, std::string> OpenAIChatStreamTranslator::on_sse_event(
         }
         if (usage_.cache_read_tokens == 0 && u->find("prompt_cache_hit_tokens")) {
             usage_.cache_read_tokens = static_cast<int>(u->find("prompt_cache_hit_tokens")->as_int());
+        }
+        if (const auto* cdet = u->find("completion_tokens_details"); cdet && cdet->is_object()) {
+            if (const auto* rt = cdet->find("reasoning_tokens"); rt && rt->is_number()) {
+                usage_.thought_tokens = static_cast<int>(rt->as_int());
+            }
         }
     }
 
@@ -1159,12 +1232,26 @@ std::expected<JsonValue, std::string> gemini_to_openai_responses(
             out.set("reasoning", JsonValue::object({{"effort", mapped}}));
             out.set("output_config", JsonValue::object({{"effort", mapped}}));
         }
+    } else if (opts.provider.is_refuseless() || opts.provider.is_koicompute()) {
+        std::string eff = resolve_effective_effort(gemini_req, opts);
+        bool on = opts.model.reasoning && !iequals_ascii(opts.model.thinking.mode, "off") &&
+                  eff != "off" && eff != "none";
+        if (!on) {
+            if (opts.model.reasoning && refuseless_model_supports_off(opts.model)) {
+                out.set("reasoning", JsonValue::object({{"effort", "off"}}));
+            }
+        } else {
+            out.set("reasoning", JsonValue::object({{"effort", map_refuseless_effort(eff, opts.model.thinking.efforts)}}));
+        }
     } else if (opts.model.reasoning) {
         std::string eff = resolve_effective_effort(gemini_req, opts);
         if (!eff.empty()) {
             if (eff == "off") eff = "none";
             else if (eff == "minimal") eff = "low";
-            else if (eff == "max" || eff == "ultra") eff = "high";
+            else if ((eff == "max" || eff == "ultra") &&
+                     !list_contains_effort(opts.model.thinking.efforts, eff)) {
+                eff = list_contains_effort(opts.model.thinking.efforts, "max") ? "max" : "high";
+            }
             out.set("reasoning", JsonValue::object({{"effort", eff}}));
         }
     }

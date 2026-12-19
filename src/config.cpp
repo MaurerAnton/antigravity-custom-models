@@ -75,6 +75,26 @@ bool ProviderConfig::is_deepseek() const {
            pid == "koicompute" || pid.starts_with("koicompute-") || pid.starts_with("koicompute_");
 }
 
+bool ProviderConfig::is_refuseless() const {
+    if (auto u = parse_url(base_url); u) {
+        std::string h = to_lower_ascii(u->host);
+        if (h == "api.refuseless.com" || h == "refuseless.com" || h.ends_with(".refuseless.com")) return true;
+    }
+    std::string pid = to_lower_ascii(id);
+    return pid == "refuseless" || pid.starts_with("refuseless-") || pid.starts_with("refuseless_");
+}
+
+bool ProviderConfig::is_koicompute() const {
+    if (auto u = parse_url(base_url); u) {
+        std::string h = to_lower_ascii(u->host);
+        if (h == "api.koicompute.co" || h == "koicompute.co" || h.ends_with(".koicompute.co")) return true;
+    }
+    std::string pid = to_lower_ascii(id);
+    return pid == "koicompute" || pid == "koi" ||
+           pid.starts_with("koicompute-") || pid.starts_with("koicompute_") ||
+           pid.starts_with("koi-") || pid.starts_with("koi_");
+}
+
 std::string Config::endpoint_base() const {
     std::string h = trim_ascii(server.host);
     if (h.empty()) h = std::string(kDefaultListenHost);
@@ -94,6 +114,8 @@ std::vector<ProviderPreset> builtin_presets() {
         {"deepseek", "DeepSeek (OpenAI-compatible)", ApiDialect::OpenAIChat, "https://api.deepseek.com", "DEEPSEEK_API_KEY", "deepseek-flash", true, 1000000, 393216, 65536, true, true, true, {"low", "high", "max"}},
         {"deepseek-anthropic", "DeepSeek (Anthropic Messages)", ApiDialect::AnthropicMessages, "https://api.deepseek.com/anthropic", "DEEPSEEK_API_KEY", "deepseek-flash", true, 1000000, 393216, 65536, true, true, true, {"low", "high", "max"}},
         {"deepseek-responses", "DeepSeek (Responses API)", ApiDialect::OpenAIResponses, "https://api.deepseek.com", "DEEPSEEK_API_KEY", "deepseek-flash", true, 1000000, 393216, 65536, true, true, true, {"low", "high", "max"}},
+        {"refuseless", "Refuseless (OpenAI-compatible)", ApiDialect::OpenAIChat, "https://api.refuseless.com/v1", "REFUSELESS_API_KEY", "deepseek-v4.1-flash-1214", true, 1048576, 131072, 131072, true, true, true, {"low", "medium", "high", "xhigh", "max"}},
+        {"koicompute", "Koi Compute (OpenAI-compatible)", ApiDialect::OpenAIChat, "https://api.koicompute.co/v1", "KOICOMPUTE_API_KEY", "deepseek/deepseek-v4.1-flash-1214", true, 1048576, 131072, 131072, true, true, true, {"low", "medium", "high", "xhigh", "max"}, 0},
         {"groq", "Groq", ApiDialect::OpenAIChat, "https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.3-70b-versatile", true, 131072, 32768, 8192, false, false, false, {}},
         {"together", "Together AI", ApiDialect::OpenAIChat, "https://api.together.xyz/v1", "TOGETHER_API_KEY", "", true, 131072, 16384, 8192, false, false, false, {}},
         {"fireworks", "Fireworks AI", ApiDialect::OpenAIChat, "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", "", true, 131072, 16384, 8192, false, false, false, {}},
@@ -111,6 +133,50 @@ std::vector<ProviderPreset> builtin_presets() {
 
 void apply_known_model_defaults(const ProviderConfig& provider, ModelConfig& model) {
     std::string mid = to_lower_ascii(trim_ascii(model.id));
+    if (provider.is_refuseless()) {
+        // Per https://docs.refuseless.com and GET https://api.refuseless.com/v1/models:
+        // DeepSeek V4.1 Flash 1214 / Abliterated have 1,048,576 context, 131,072 max_output_tokens,
+        // vision=true, and reasoning_efforts ["off","low","medium","high","xhigh","max"].
+        model.context_window = (mid == "gemma-4-26b-storyteller") ? 262144 : 1048576;
+        if (mid == "deepseek-v4.1-flash-fast") {
+            model.max_output_tokens = 262144;
+        } else if (mid == "minimax-m3.1-flash") {
+            model.max_output_tokens = 512000;
+        } else if (mid == "qwen4-35b" || mid == "qwen4-35b-abliterated") {
+            model.max_output_tokens = 66560;
+        } else {
+            model.max_output_tokens = 131072;
+        }
+        model.default_max_output = model.max_output_tokens;
+        model.reasoning = (mid != "gemma-4-26b-storyteller");
+        model.supports_images = (mid != "glm-5.3-abliterated");
+        model.thinking.mode = model.reasoning ? "enabled" : "off";
+        model.thinking.default_level = model.reasoning ? "max" : "off";
+        if (mid == "deepseek-v4.1-flash-1214" || mid == "deepseek-v4.1-flash-abliterated" ||
+            mid == "deepseek-v4.1-flash-abliterated-fast" || mid == "ergo-1.0" ||
+            mid == "kimi-k3.1-pro" || mid == "kimi-k3.1-pro-abliterated") {
+            model.thinking.efforts = {"low", "medium", "high", "xhigh", "max"};
+        } else if (model.reasoning) {
+            model.thinking.efforts = {"low", "high", "max"};
+        } else {
+            model.thinking.efforts.clear();
+        }
+        return;
+    }
+    if (provider.is_koicompute()) {
+        // Per GET https://api.koicompute.co/v1/models:
+        // deepseek/deepseek-v4.1-flash-1214, moonshotai/kimi-k3.1-pro, z-ai/glm-5.3-flash: 1,048,576 context, 131,072 max_output.
+        // z-ai/glm-5.4, z-ai/glm-5.3: 1,000,000 context, 131,072 max_output.
+        model.context_window = (mid == "z-ai/glm-5.4" || mid == "z-ai/glm-5.3") ? 1000000 : 1048576;
+        model.max_output_tokens = 131072;
+        model.default_max_output = 131072;
+        model.reasoning = true;
+        model.supports_images = (mid != "z-ai/glm-5.3");
+        model.thinking.mode = "enabled";
+        model.thinking.default_level = "max";
+        model.thinking.efforts = {"low", "medium", "high", "xhigh", "max"};
+        return;
+    }
     if (provider.is_deepseek() || mid.starts_with("deepseek-")) {
         // Per https://api-docs.deepseek.com/quick_start/pricing & create-chat-completion:
         // deepseek-flash (DeepSeek-V4.1-Flash-1214) and deepseek-v4-pro (DeepSeek-V4-Pro-0813)
@@ -232,6 +298,10 @@ JsonValue config_to_json(const Config& cfg, bool redact_secrets) {
     routing.set("fallbackEnabled", cfg.routing.fallback_enabled);
     routing.set("fallbackOrder", str_vec_to_json(cfg.routing.fallback_order));
     routing.set("fallbackOnStatuses", str_vec_to_json(cfg.routing.fallback_on_statuses));
+    routing.set("cloudcodeQuotaFallback", cfg.routing.cloudcode_quota_fallback);
+    routing.set("cloudcodeQuotaFallbackModel", cfg.routing.cloudcode_quota_fallback_model);
+    routing.set("cloudcodeQuotaFallbackEffort", cfg.routing.cloudcode_quota_fallback_effort);
+    routing.set("cloudcodeQuotaCooldownSec", cfg.routing.cloudcode_quota_cooldown_sec);
     routing.set("subagents", std::move(sub));
     root.set("routing", std::move(routing));
 
@@ -257,6 +327,7 @@ JsonValue config_to_json(const Config& cfg, bool redact_secrets) {
         pj.set("hasApiKey", !p.resolved_api_key().empty());
         pj.set("enabled", p.enabled);
         pj.set("preserveReasoning", p.preserve_reasoning);
+        pj.set("maxRpm", p.max_rpm);
 
         JsonValue hdrs = JsonValue::object();
         for (const auto& [hk, hv] : p.custom_headers) {
@@ -334,6 +405,14 @@ std::expected<Config, std::string> config_from_json(const JsonValue& j) {
         if (const auto* v = rt->find("fallbackEnabled"); v && v->is_bool()) cfg.routing.fallback_enabled = v->as_bool();
         cfg.routing.fallback_order = json_to_str_vec(rt->find("fallbackOrder"));
         cfg.routing.fallback_on_statuses = json_to_str_vec(rt->find("fallbackOnStatuses"));
+        if (const auto* v = rt->find("cloudcodeQuotaFallback"); v && v->is_bool())
+            cfg.routing.cloudcode_quota_fallback = v->as_bool();
+        if (const auto* v = rt->find("cloudcodeQuotaFallbackModel"); v && v->is_string())
+            cfg.routing.cloudcode_quota_fallback_model = v->as_string();
+        if (const auto* v = rt->find("cloudcodeQuotaFallbackEffort"); v && v->is_string())
+            cfg.routing.cloudcode_quota_fallback_effort = v->as_string();
+        if (const auto* v = rt->find("cloudcodeQuotaCooldownSec"); v && v->is_number())
+            cfg.routing.cloudcode_quota_cooldown_sec = std::max(0, static_cast<int>(v->as_int(300)));
 
         if (const auto* sub = rt->find("subagents"); sub && sub->is_object()) {
             if (const auto* v = sub->find("forceAllSubagents"); v && v->is_bool())
@@ -382,6 +461,8 @@ std::expected<Config, std::string> config_from_json(const JsonValue& j) {
             if (const auto* v = pj.find("apiKeyEnv"); v && v->is_string()) p.api_key_env = trim_ascii(v->as_string());
             if (const auto* v = pj.find("enabled"); v && v->is_bool()) p.enabled = v->as_bool();
             if (const auto* v = pj.find("preserveReasoning"); v && v->is_bool()) p.preserve_reasoning = v->as_bool();
+            if (const auto* v = pj.find("maxRpm"); v && v->is_number())
+                p.max_rpm = std::max(0, static_cast<int>(v->as_int(0)));
             if (const auto* ch = pj.find("customHeaders"); ch && ch->is_object()) {
                 for (const auto& [hk, hv] : ch->as_object()) {
                     if (hv.is_string()) p.custom_headers[hk] = hv.as_string();

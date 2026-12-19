@@ -470,4 +470,689 @@ AGYCM_TEST(gateway_retries_http200_sse_unavailable_and_maps_persistent_to_503) {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+AGYCM_TEST(cloudcode_parent_429_fails_over_to_subagent_model) {
+    std::atomic<int> cloudcode_429_hits{0};
+    std::atomic<int> custom_hits{0};
+    std::string last_custom_body;
+    std::mutex body_mu;
+
+    MockUpstreamServer mock_cloudcode([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        r.headers.emplace("Content-Type", "application/json");
+        if (req.path.ends_with(":streamGenerateContent") || req.path.ends_with(":generateContent")) {
+            ++cloudcode_429_hits;
+            r.status = 429;
+            r.body = R"({"error":{"code":429,"message":"You have exhausted your weekly quota.","status":"RESOURCE_EXHAUSTED"}})";
+            return r;
+        }
+        r.status = 200;
+        r.body = "{}";
+        return r;
+    });
+
+    MockUpstreamServer mock_custom([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++custom_hits;
+            {
+                std::scoped_lock lk(body_mu);
+                last_custom_body = req.body;
+            }
+            r.status = 200;
+            r.headers.emplace("Content-Type", "text/event-stream");
+            r.body =
+                "data: {\"id\":\"chatcmpl-qf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Seamless quota failover ok\"},\"finish_reason\":null}]}\n\n"
+                "data: {\"id\":\"chatcmpl-qf\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\n"
+                "data: [DONE]\n\n";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    mock_cloudcode.start();
+    mock_custom.start();
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / ("agycm_qfb_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+    ConfigStore store(tmp_dir / "config.json");
+
+    Config cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.routing.cloudcode_quota_fallback = true;
+    cfg.routing.cloudcode_quota_cooldown_sec = 60;
+    cfg.routing.subagents.force_all_subagents = true;
+    cfg.routing.subagents.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.subagents.default_effort = "max";
+
+    ProviderConfig prov;
+    prov.id = "refuseless";
+    prov.name = "Refuseless";
+    prov.api = ApiDialect::OpenAIChat;
+    prov.base_url = mock_custom.base_url() + "/v1";
+    prov.api_key = "sk-test-refuseless";
+    ModelConfig mc;
+    mc.id = "deepseek-v4.1-flash-1214";
+    mc.name = "DeepSeek v4.1 Flash";
+    mc.reasoning = true;
+    mc.thinking.efforts = {"low", "medium", "high", "max"};
+    mc.thinking.default_level = "max";
+    prov.models.push_back(mc);
+    cfg.providers.push_back(prov);
+
+    REQUIRE(store.save(cfg).has_value());
+
+    GatewayServer server(store, tmp_dir / "certs");
+    server.set_cloudcode_upstream_override(mock_cloudcode.base_url());
+    REQUIRE(server.start().has_value());
+
+    HttpClient client;
+    HttpClientOptions copts;
+    copts.allow_insecure_lan = true;
+    std::string gw = "http://127.0.0.1:" + std::to_string(server.bound_port());
+
+    std::string parent_req = R"({
+        "model": "gemini-3.5-pro",
+        "request": {
+            "contents": [{"role": "user", "parts": [{"text": "Continue this chat even at 0% Gemini quota"}]}]
+        }
+    })";
+
+    // Turn 1: CloudCode returns 429 -> seamlessly fails over to subagent model (HTTP 200 SSE CloudCode envelope)
+    auto r1 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, parent_req, copts);
+    REQUIRE(r1.has_value());
+    REQUIRE_EQ(r1->status, 200);
+    REQUIRE(r1->body.find("Seamless quota failover ok") != std::string::npos);
+    REQUIRE(r1->body.find("\"response\"") != std::string::npos);
+    REQUIRE_EQ(cloudcode_429_hits.load(), 1);
+    REQUIRE_EQ(custom_hits.load(), 1);
+
+    // Turn 2: Within cooldown -> skips 429 CloudCode upstream directly and serves via custom subagent model
+    auto r2 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, parent_req, copts);
+    REQUIRE(r2.has_value());
+    REQUIRE_EQ(r2->status, 200);
+    REQUIRE(r2->body.find("Seamless quota failover ok") != std::string::npos);
+    REQUIRE_EQ(cloudcode_429_hits.load(), 1);
+    REQUIRE_EQ(custom_hits.load(), 2);
+
+    // Verify status/overview reports quotaFallbackRequests == 2
+    auto st = client.request("GET", gw + "/api/overview", {}, "", copts);
+    REQUIRE(st.has_value() && st->status == 200);
+    auto st_j = parse_json(st->body);
+    REQUIRE(st_j.has_value());
+    REQUIRE_EQ((*st_j)["quotaFallbackRequests"].as_int(), std::int64_t{2});
+
+    server.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+AGYCM_TEST(insufficient_balance_switches_directly_to_koicompute_and_tracks_subagent_rpm) {
+    std::atomic<int> ref_hits{0};
+    std::atomic<int> koi_hits{0};
+    std::string last_koi_body;
+    std::mutex body_mu;
+
+    MockUpstreamServer mock_ref([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++ref_hits;
+            r.status = 402;
+            r.headers.emplace("Content-Type", "application/json");
+            r.body = R"({"error":{"code":"insufficient_balance","message":"Insufficient balance. Please top up."}})";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    MockUpstreamServer mock_koi([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++koi_hits;
+            {
+                std::scoped_lock lk(body_mu);
+                last_koi_body = req.body;
+            }
+            r.status = 200;
+            r.headers.emplace("Content-Type", "text/event-stream");
+            r.body =
+                "data: {\"id\":\"koi-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"max thinking\"},\"finish_reason\":null}]}\n\n"
+                "data: {\"id\":\"koi-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Served by Koi Compute\"},\"finish_reason\":null}]}\n\n"
+                "data: {\"id\":\"koi-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8}}\n\n"
+                "data: [DONE]\n\n";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    MockUpstreamServer mock_cloudcode([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path.ends_with(":streamGenerateContent") || req.path.ends_with(":generateContent")) {
+            r.status = 429;
+            r.headers.emplace("Content-Type", "application/json");
+            r.body = R"({"error":{"code":429,"message":"Quota exhausted","status":"RESOURCE_EXHAUSTED"}})";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    mock_ref.start();
+    mock_koi.start();
+    mock_cloudcode.start();
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / ("agycm_koi_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+    ConfigStore store(tmp_dir / "config.json");
+
+    Config cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.routing.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.fallback_enabled = true;
+    cfg.routing.fallback_order = {"koicompute/deepseek/deepseek-v4.1-flash-1214"};
+    cfg.routing.cloudcode_quota_fallback = true;
+    cfg.routing.cloudcode_quota_cooldown_sec = 60;
+    cfg.routing.subagents.force_all_subagents = true;
+    cfg.routing.subagents.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.subagents.default_effort = "max";
+
+    ProviderConfig ref;
+    ref.id = "refuseless";
+    ref.name = "Refuseless";
+    ref.api = ApiDialect::OpenAIChat;
+    ref.base_url = mock_ref.base_url() + "/v1";
+    ref.api_key = "sk-test-ref";
+    ref.preserve_reasoning = true;
+    ModelConfig rm1{.id = "deepseek-v4.1-flash-1214", .name = "DeepSeek V4.1 Flash 1214", .reasoning = true, .supports_images = true};
+    apply_known_model_defaults(ref, rm1);
+    ref.models.push_back(rm1);
+
+    ProviderConfig koi;
+    koi.id = "koicompute";
+    koi.name = "Koi Compute";
+    koi.api = ApiDialect::OpenAIChat;
+    koi.base_url = mock_koi.base_url() + "/v1";
+    koi.api_key = "sk-test-koi";
+    koi.preserve_reasoning = true;
+    ModelConfig km1{.id = "deepseek/deepseek-v4.1-flash-1214", .name = "DeepSeek V4.1 Flash 1214 (Koi)", .reasoning = true, .supports_images = true};
+    apply_known_model_defaults(koi, km1);
+    koi.models.push_back(km1);
+
+    cfg.providers = {ref, koi};
+    REQUIRE(store.save(cfg).has_value());
+
+    GatewayServer server(store, tmp_dir / "certs");
+    server.set_cloudcode_upstream_override(mock_cloudcode.base_url());
+    REQUIRE(server.start().has_value());
+
+    HttpClient client;
+    HttpClientOptions copts;
+    copts.allow_insecure_lan = true;
+    std::string gw = "http://127.0.0.1:" + std::to_string(server.bound_port());
+
+    std::string subagent_req = R"({
+        "model": "gemini-4-neon-xhigh",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "You are a research subagent spawned by invoke_subagent."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Inspect the codebase"}]}]
+        }
+    })";
+
+    // Turn 1: Subagent hits refuseless -> HTTP 402 -> transparently retries on koicompute (HTTP 200!)
+    auto r1 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, subagent_req, copts);
+    REQUIRE(r1.has_value());
+    REQUIRE_EQ(r1->status, 200);
+    REQUIRE(r1->body.find("Served by Koi Compute") != std::string::npos);
+    REQUIRE_EQ(ref_hits.load(), 1);
+    REQUIRE_EQ(koi_hits.load(), 1);
+
+    // Verify Koi received max reasoning + max_tokens=131072
+    {
+        std::scoped_lock lk(body_mu);
+        auto pj = parse_json(last_koi_body);
+        REQUIRE(pj.has_value());
+        REQUIRE_EQ((*pj)["model"].as_string(), "deepseek/deepseek-v4.1-flash-1214");
+        REQUIRE_EQ((*pj)["reasoning_effort"].as_string(), "max");
+        REQUIRE_EQ((*pj)["max_tokens"].as_int(), std::int64_t{131072});
+    }
+
+    // Turn 2: Second subagent request skips refuseless DIRECTLY -> goes straight to koicompute!
+    auto r2 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, subagent_req, copts);
+    REQUIRE(r2.has_value());
+    REQUIRE_EQ(r2->status, 200);
+    REQUIRE_EQ(ref_hits.load(), 1);
+    REQUIRE_EQ(koi_hits.load(), 2);
+
+    // Turn 3: Direct Gemini proxy call explicitly naming refuseless/... ALSO goes straight to koicompute!
+    auto r3 = client.request("POST", gw + "/v1beta/models/refuseless/deepseek-v4.1-flash-1214:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}, {"x-goog-api-key", "agy-cm-local"}},
+                             R"({"contents":[{"role":"user","parts":[{"text":"Direct call"}]}]})", copts);
+    REQUIRE(r3.has_value());
+    REQUIRE_EQ(r3->status, 200);
+    REQUIRE_EQ(ref_hits.load(), 1);
+    REQUIRE_EQ(koi_hits.load(), 3);
+
+    // Turn 4: CloudCode parent 429 quota fallback ALSO skips refuseless and goes straight to koicompute!
+    auto r4 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}},
+                             R"({"model":"gemini-4-neon-xhigh","request":{"contents":[{"role":"user","parts":[{"text":"Parent chat"}]}]}})",
+                             copts);
+    REQUIRE(r4.has_value());
+    REQUIRE_EQ(r4->status, 200);
+    REQUIRE_EQ(ref_hits.load(), 1);
+    REQUIRE_EQ(koi_hits.load(), 4);
+
+    // Verify /api/overview reports exact subagent RPM & active balanceFailover
+    auto ov_res = client.request("GET", gw + "/api/overview", {}, "", copts);
+    REQUIRE(ov_res.has_value() && ov_res->status == 200);
+    auto ov = parse_json(ov_res->body);
+    REQUIRE(ov.has_value());
+    REQUIRE((*ov)["subagentRpm"].is_object());
+    REQUIRE_EQ((*ov)["subagentRpm"]["last1mCount"].as_int(), std::int64_t{2});
+    REQUIRE_EQ((*ov)["subagentRpm"]["totalCount"].as_int(), std::int64_t{2});
+    REQUIRE((*ov)["subagentRpm"]["last1m"].as_double() > 0.0);
+    REQUIRE((*ov)["subagentRpm"]["sessionAvg"].as_double() > 0.0);
+    REQUIRE_EQ((*ov)["totalRpm"]["totalCount"].as_int(), std::int64_t{4});
+    REQUIRE_EQ((*ov)["providerStats"]["koicompute"]["totalCount"].as_int(), std::int64_t{4});
+    REQUIRE((*ov)["balanceFailover"]["active"].as_bool());
+    REQUIRE_EQ((*ov)["balanceFailover"]["failoverRequests"].as_int(), std::int64_t{4});
+    const auto& exh0 = (*ov)["balanceFailover"]["exhaustedProviders"].as_array().at(0);
+    REQUIRE_EQ(exh0.find("providerId")->as_string(), "refuseless");
+    REQUIRE_EQ(exh0.find("switchedToRef")->as_string(),
+               "koicompute/deepseek/deepseek-v4.1-flash-1214");
+
+    // Resetting failover clears exhausted state
+    auto rst = client.request("POST", gw + "/api/v1/failover/reset", {{"Content-Type", "application/json"}}, "{}", copts);
+    REQUIRE(rst.has_value() && rst->status == 200);
+    auto ov2 = parse_json(client.request("GET", gw + "/api/overview", {}, "", copts)->body);
+    REQUIRE(ov2.has_value());
+    REQUIRE(!(*ov2)["balanceFailover"]["active"].as_bool());
+
+    server.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+AGYCM_TEST(three_tier_balance_failover_refuseless_to_koi_to_official_deepseek) {
+    std::atomic<int> ref_hits{0};
+    std::atomic<int> koi_hits{0};
+    std::atomic<int> ds_hits{0};
+    std::string last_ds_body;
+    std::mutex body_mu;
+
+    MockUpstreamServer mock_ref([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++ref_hits;
+            r.status = 402;
+            r.headers.emplace("Content-Type", "application/json");
+            r.body = R"({"error":{"message":"Insufficient balance on refuseless"}})";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    MockUpstreamServer mock_koi([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++koi_hits;
+            r.status = 402;
+            r.headers.emplace("Content-Type", "application/json");
+            r.body = R"({"error":{"message":"Out of credits on koicompute"}})";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    MockUpstreamServer mock_ds([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++ds_hits;
+            {
+                std::scoped_lock lk(body_mu);
+                last_ds_body = req.body;
+            }
+            r.status = 200;
+            r.headers.emplace("Content-Type", "text/event-stream");
+            r.body =
+                "data: {\"id\":\"ds-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"ds max thinking\"},\"finish_reason\":null}]}\n\n"
+                "data: {\"id\":\"ds-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Served by Official DeepSeek\"},\"finish_reason\":null}]}\n\n"
+                "data: {\"id\":\"ds-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":18,\"completion_tokens\":6}}\n\n"
+                "data: [DONE]\n\n";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    mock_ref.start();
+    mock_koi.start();
+    mock_ds.start();
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / ("agycm_3tier_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+    ConfigStore store(tmp_dir / "config.json");
+
+    Config cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.routing.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.fallback_enabled = true;
+    cfg.routing.fallback_order = {"koicompute/deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-flash"};
+    cfg.routing.subagents.force_all_subagents = true;
+    cfg.routing.subagents.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.subagents.default_effort = "max";
+
+    ProviderConfig ref;
+    ref.id = "refuseless";
+    ref.api = ApiDialect::OpenAIChat;
+    ref.base_url = mock_ref.base_url() + "/v1";
+    ref.api_key = "sk-ref";
+    ModelConfig rm{.id = "deepseek-v4.1-flash-1214", .reasoning = true, .supports_images = true};
+    apply_known_model_defaults(ref, rm);
+    ref.models.push_back(rm);
+
+    ProviderConfig koi;
+    koi.id = "koicompute";
+    koi.api = ApiDialect::OpenAIChat;
+    koi.base_url = mock_koi.base_url() + "/v1";
+    koi.api_key = "sk-koi";
+    koi.max_rpm = 60;
+    ModelConfig km{.id = "deepseek/deepseek-v4.1-flash-1214", .reasoning = true, .supports_images = true};
+    apply_known_model_defaults(koi, km);
+    koi.models.push_back(km);
+
+    ProviderConfig ds;
+    ds.id = "deepseek";
+    ds.api = ApiDialect::OpenAIChat;
+    ds.base_url = mock_ds.base_url();
+    ds.api_key = "sk-ds";
+    ds.preserve_reasoning = true;
+    ModelConfig dm{.id = "deepseek-flash", .reasoning = true, .supports_images = true};
+    apply_known_model_defaults(ds, dm);
+    dm.thinking.default_level = "max";
+    ds.models.push_back(dm);
+
+    cfg.providers = {ref, koi, ds};
+    REQUIRE(store.save(cfg).has_value());
+
+    GatewayServer server(store, tmp_dir / "certs");
+    REQUIRE(server.start().has_value());
+
+    HttpClient client;
+    HttpClientOptions copts;
+    copts.allow_insecure_lan = true;
+    std::string gw = "http://127.0.0.1:" + std::to_string(server.bound_port());
+
+    std::string sub_req = R"({
+        "model": "gemini-4-neon-xhigh",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "You are a research subagent spawned by invoke_subagent."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Run task"}]}]
+        }
+    })";
+
+    // Turn 1: refuseless 402 -> koicompute (queued <= 60 RPM) 402 -> Official DeepSeek 200!
+    auto r1 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, sub_req, copts);
+    REQUIRE(r1.has_value() && r1->status == 200);
+    REQUIRE(r1->body.find("Served by Official DeepSeek") != std::string::npos);
+    REQUIRE_EQ(ref_hits.load(), 1);
+    REQUIRE_EQ(koi_hits.load(), 1);
+    REQUIRE_EQ(ds_hits.load(), 1);
+
+    // Verify official DeepSeek received exact thinking=enabled + reasoning_effort=max!
+    {
+        std::scoped_lock lk(body_mu);
+        auto pj = parse_json(last_ds_body);
+        REQUIRE(pj.has_value());
+        REQUIRE_EQ((*pj)["model"].as_string(), "deepseek-flash");
+        REQUIRE_EQ((*pj)["reasoning_effort"].as_string(), "max");
+        REQUIRE_EQ((*pj)["thinking"]["type"].as_string(), "enabled");
+    }
+
+    // Turn 2: Skips BOTH refuseless AND koicompute directly -> straight to Official DeepSeek!
+    auto r2 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, sub_req, copts);
+    REQUIRE(r2.has_value() && r2->status == 200);
+    REQUIRE_EQ(ref_hits.load(), 1);
+    REQUIRE_EQ(koi_hits.load(), 1);
+    REQUIRE_EQ(ds_hits.load(), 2);
+
+    // Verify overview exposes providerQueues.koicompute (maxRpm=60) and both exhausted providers -> deepseek/deepseek-flash
+    auto ov = parse_json(client.request("GET", gw + "/api/overview", {}, "", copts)->body);
+    REQUIRE(ov.has_value());
+    REQUIRE_EQ((*ov)["providerQueues"]["koicompute"]["maxRpm"].as_int(), std::int64_t{60});
+    REQUIRE_EQ((*ov)["balanceFailover"]["exhaustedProviders"].as_array().size(), std::size_t{2});
+    REQUIRE_EQ((*ov)["providerStats"]["deepseek"]["totalCount"].as_int(), std::int64_t{2});
+
+    server.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+AGYCM_TEST(http200_sse_unavailable_retries_and_fails_over) {
+    std::atomic<int> ref_hits{0};
+    std::atomic<int> koi_hits{0};
+    std::atomic<bool> ref_always_fail{false};
+
+    MockUpstreamServer mock_ref([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            int n = ++ref_hits;
+            r.status = 200;
+            r.headers.emplace("Content-Type", "text/event-stream");
+            if (ref_always_fail.load() || n == 1) {
+                r.body = "data: {\"error\":{\"message\":\"The model is unavailable.\"}}\n\n";
+            } else {
+                r.body =
+                    "data: {\"id\":\"chatcmpl-ref-retry\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Recovered on primary retry!\"},\"finish_reason\":null}]}\n\n"
+                    "data: {\"id\":\"chatcmpl-ref-retry\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+            }
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    MockUpstreamServer mock_koi([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++koi_hits;
+            r.status = 200;
+            r.headers.emplace("Content-Type", "text/event-stream");
+            r.body =
+                "data: {\"id\":\"chatcmpl-koi-fb\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Failed over to Koi after HTTP200 SSE error!\"},\"finish_reason\":null}]}\n\n"
+                "data: {\"id\":\"chatcmpl-koi-fb\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    mock_ref.start();
+    mock_koi.start();
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / ("agycm_sse200_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+    ConfigStore store(tmp_dir / "config.json");
+
+    Config cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.routing.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.fallback_enabled = true;
+    cfg.routing.fallback_order = {"koicompute/deepseek/deepseek-v4.1-flash-1214"};
+    cfg.routing.subagents.force_all_subagents = true;
+    cfg.routing.subagents.default_model = "refuseless/deepseek-v4.1-flash-1214";
+
+    ProviderConfig ref;
+    ref.id = "refuseless";
+    ref.api = ApiDialect::OpenAIChat;
+    ref.base_url = mock_ref.base_url() + "/v1";
+    ref.api_key = "sk-ref";
+    ref.models.push_back(ModelConfig{.id = "deepseek-v4.1-flash-1214", .reasoning = true, .supports_images = true});
+
+    ProviderConfig koi;
+    koi.id = "koicompute";
+    koi.api = ApiDialect::OpenAIChat;
+    koi.base_url = mock_koi.base_url() + "/v1";
+    koi.api_key = "sk-koi";
+    koi.max_rpm = 60;
+    koi.models.push_back(ModelConfig{.id = "deepseek/deepseek-v4.1-flash-1214", .reasoning = true, .supports_images = true});
+
+    cfg.providers = {ref, koi};
+    REQUIRE(store.save(cfg).has_value());
+
+    GatewayServer server(store, tmp_dir / "certs");
+    REQUIRE(server.start().has_value());
+
+    HttpClient client;
+    HttpClientOptions copts;
+    copts.allow_insecure_lan = true;
+    std::string gw = "http://127.0.0.1:" + std::to_string(server.bound_port());
+    std::string sub_req = R"({
+        "model": "gemini-4-neon-xhigh",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "You are a research subagent spawned by invoke_subagent."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Test"}]}]
+        }
+    })";
+
+    // Case 1: Single transient HTTP 200 SSE "The model is unavailable." -> recovers on primary retry!
+    auto r1 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, sub_req, copts);
+    REQUIRE(r1.has_value() && r1->status == 200);
+    REQUIRE(r1->body.find("Recovered on primary retry!") != std::string::npos);
+    REQUIRE_EQ(ref_hits.load(), 2);
+    REQUIRE_EQ(koi_hits.load(), 0);
+
+    // Case 2: Persistent HTTP 200 SSE "The model is unavailable." -> retries four times then fails over to Koi!
+    ref_hits.store(0);
+    koi_hits.store(0);
+    ref_always_fail.store(true);
+    auto r2 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, sub_req, copts);
+    REQUIRE(r2.has_value() && r2->status == 200);
+    REQUIRE(r2->body.find("Failed over to Koi after HTTP200 SSE error!") != std::string::npos);
+    REQUIRE_EQ(ref_hits.load(), 4);
+    REQUIRE_EQ(koi_hits.load(), 1);
+
+    server.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+AGYCM_TEST(upstream_429_retries_same_provider_before_failover) {
+    std::atomic<int> koi_hits{0};
+    std::atomic<int> ref_hits{0};
+
+    MockUpstreamServer mock_ref([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++ref_hits;
+            r.status = 402;
+            r.headers.emplace("Content-Type", "application/json");
+            r.body = R"({"error":{"code":"insufficient_credits_for_hold","message":"Balance too low","type":"api_error"}})";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    MockUpstreamServer mock_koi([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            int n = ++koi_hits;
+            if (n == 1) {
+                r.status = 429;
+                r.headers.emplace("Content-Type", "application/json");
+                r.body = R"({"error":{"message":"Too many Stream requests. Slow down and retry shortly.","type":"rate_limit_error","code":"rate_limit_exceeded"}})";
+                return r;
+            }
+            r.status = 200;
+            r.headers.emplace("Content-Type", "text/event-stream");
+            r.body =
+                "data: {\"id\":\"chatcmpl-koi\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Recovered on koi after 429 backoff!\"},\"finish_reason\":null}]}\n\n"
+                "data: {\"id\":\"chatcmpl-koi\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    mock_ref.start();
+    mock_koi.start();
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / ("agycm_429_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+    ConfigStore store(tmp_dir / "config.json");
+
+    Config cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.routing.default_model = "refuseless/deepseek-v4.1-flash-1214";
+    cfg.routing.fallback_enabled = true;
+    cfg.routing.fallback_order = {"koicompute/deepseek/deepseek-v4.1-flash-1214"};
+    cfg.routing.subagents.force_all_subagents = true;
+    cfg.routing.subagents.default_model = "refuseless/deepseek-v4.1-flash-1214";
+
+    ProviderConfig ref;
+    ref.id = "refuseless";
+    ref.api = ApiDialect::OpenAIChat;
+    ref.base_url = mock_ref.base_url() + "/v1";
+    ref.api_key = "sk-ref";
+    ref.models.push_back(ModelConfig{.id = "deepseek-v4.1-flash-1214", .reasoning = true, .supports_images = true});
+
+    ProviderConfig koi;
+    koi.id = "koicompute";
+    koi.api = ApiDialect::OpenAIChat;
+    koi.base_url = mock_koi.base_url() + "/v1";
+    koi.api_key = "sk-koi";
+    koi.max_rpm = 0;
+    koi.models.push_back(ModelConfig{.id = "deepseek/deepseek-v4.1-flash-1214", .reasoning = true, .supports_images = true});
+
+    cfg.providers = {ref, koi};
+    REQUIRE(store.save(cfg).has_value());
+
+    GatewayServer server(store, tmp_dir / "certs");
+    REQUIRE(server.start().has_value());
+
+    HttpClient client;
+    HttpClientOptions copts;
+    copts.allow_insecure_lan = true;
+    std::string gw = "http://127.0.0.1:" + std::to_string(server.bound_port());
+    std::string sub_req = R"({
+        "model": "gemini-4-neon-xhigh",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "You are a research subagent spawned by invoke_subagent."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Test 429 retry"}]}]
+        }
+    })";
+
+    auto r1 = client.request("POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+                             {{"Content-Type", "application/json"}}, sub_req, copts);
+    REQUIRE(r1.has_value() && r1->status == 200);
+    REQUIRE(r1->body.find("Recovered on koi after 429 backoff!") != std::string::npos);
+    REQUIRE_EQ(koi_hits.load(), 2);
+    REQUIRE_EQ(ref_hits.load(), 1);
+
+    server.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 int main() { return agycm::test::run_all(); }
