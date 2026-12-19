@@ -407,11 +407,8 @@ def handle(client, client_address=None, server=None):
             _send_healthz(client)
             return
 
-        # Тяжёлая фаза (чтение тела + JSON-трансформация) ограничена семафором,
-        # чтобы одновременные 16 МБ запросы не выбивали cgroup по памяти.
-        _heavy_sem.acquire()
-        acquired = True
-
+        # Сначала принимаем тело целиком, чтобы шлюз не блокировался на записи
+        # (иначе его 30-секундный POLLOUT-таймаут даёт 503 socket write timed out).
         body = _read_body(client, headers, rest)
         rest = None
         if body and len(body) >= (1 << 20):
@@ -422,14 +419,25 @@ def handle(client, client_address=None, server=None):
         up_headers = _build_up_headers(req_headers)
 
         base_body = body
+        base_len = len(base_body) if base_body else 0
         new_body = body
         is_koi_messages = method == "POST" and bool(base_body) and up_path_only == "/v1/messages"
         if is_koi_messages:
-            doc, _hoisted, _imgs, note = prepare_koi_doc(base_body)
-            if doc is not None:
-                new_body = _serialize_doc(doc)
-                if note:
-                    log(f"{method} {path_only}: {note} ({len(base_body)} -> {len(new_body)} bytes)")
+            # Тяжёлая фаза (JSON-разбор/сжатие) короткая и ограничена семафором,
+            # чтобы одновременные 16 МБ запросы не выбивали cgroup по памяти.
+            _heavy_sem.acquire()
+            acquired = True
+            try:
+                doc, _hoisted, _imgs, note = prepare_koi_doc(base_body)
+                if doc is not None:
+                    new_body = _serialize_doc(doc)
+                    if note:
+                        log(f"{method} {path_only}: {note} ({base_len} -> {len(new_body)} bytes)")
+            finally:
+                _heavy_sem.release()
+                acquired = False
+            base_body = None
+            body = None
 
         resp = None
         status = 0
@@ -442,7 +450,7 @@ def handle(client, client_address=None, server=None):
                 if omitted:
                     log(
                         f"{method} {path_only}: omitted {omitted} old image(s), kept {kept} image(s) "
-                        f"({len(base_body)} -> {len(new_body)} bytes)"
+                        f"({base_len} -> {len(new_body)} bytes)"
                     )
             conn = _connect_upstream()
             body_to_send = new_body if method in ("POST", "PUT", "PATCH") or new_body else None
