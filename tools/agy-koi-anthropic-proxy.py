@@ -68,6 +68,13 @@ IMAGE_HINT_TTL_SEC = 60
 OMIT_IMAGE_TEXT = "[earlier image omitted to stay within provider image limit]"
 IMAGE_HINT = {}
 
+# Ограничение числа одновременно обрабатываемых тяжёлых запросов (чтение тела +
+# JSON-разбор/сжатие + ожидание заголовков ответа). Стриминг SSE сюда не входит
+# и после получения заголовков слот освобождается.
+HEAVY_CONCURRENCY = int(os.environ.get("AGY_KOI_PROXY_HEAVY_CONCURRENCY", "4"))
+
+_SSL_CTX = ssl.create_default_context()
+_heavy_sem = threading.Semaphore(HEAVY_CONCURRENCY)
 _log_lock = threading.Lock()
 _trim_lock = threading.Lock()
 _hint_lock = threading.Lock()
@@ -586,7 +593,8 @@ def _read_chunked(conn, buf):
         del work[:size + 2]
 
 
-def read_request(conn):
+def _read_head(conn):
+    """Читает только заголовки запроса. Возвращает (head, headers, rest)."""
     hdr_buf = bytearray()
     while b"\r\n\r\n" not in hdr_buf:
         chunk = conn.recv(65536)
@@ -599,8 +607,10 @@ def read_request(conn):
     head = bytes(hdr_buf[:sep])
     rest = bytearray(hdr_buf[sep + 4:])
     del hdr_buf
-    headers = head.decode("latin-1", "replace")
+    return head, head.decode("latin-1", "replace"), rest
 
+
+def _read_body(conn, headers, rest):
     length = 0
     is_chunked = False
     expect_100 = False
@@ -619,10 +629,10 @@ def read_request(conn):
     if is_chunked:
         body = _read_chunked(conn, rest)
         del rest
-        return head, headers, body
+        return body
 
     if length == 0:
-        return head, headers, b""
+        return b""
 
     while len(rest) < length:
         need = length - len(rest)
@@ -632,7 +642,7 @@ def read_request(conn):
         rest.extend(chunk)
     if len(rest) > length:
         del rest[length:]
-    return head, headers, rest
+    return rest
 
 
 def parse_header_lines(head_bytes):
@@ -672,8 +682,7 @@ def _send_healthz(client):
 
 
 def _connect_upstream():
-    ctx = ssl.create_default_context()
-    conn = http.client.HTTPSConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=300, context=ctx)
+    conn = http.client.HTTPSConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=300, context=_SSL_CTX)
     conn.connect()
     try:
         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -682,45 +691,55 @@ def _connect_upstream():
     return conn
 
 
+def _build_up_headers(req_headers):
+    skip = {
+        "host", "connection", "content-length", "transfer-encoding",
+        "expect", "accept-encoding", "keep-alive", "proxy-connection",
+        "te", "trailer", "upgrade",
+    }
+    up_headers = {}
+    has_ua = False
+    for k, v in req_headers:
+        lk = k.lower()
+        if lk in skip:
+            continue
+        if lk == "user-agent":
+            has_ua = True
+        up_headers[k] = v
+    if not has_ua:
+        up_headers["User-Agent"] = "agy-koi-anthropic-proxy/1.0"
+    up_headers["Accept-Encoding"] = "identity"
+    return up_headers
+
+
 def handle(client, client_address=None, server=None):
     conn = None
+    acquired = False
     had_large_body = False
     try:
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         client.settimeout(300)
-        head, headers_raw, body = read_request(client)
+        head, headers, rest = _read_head(client)
         if head is None:
             return
         method, target, req_headers = parse_header_lines(head)
-
         path_only = target.partition("?")[0]
         if method == "GET" and path_only == "/healthz":
             _send_healthz(client)
             return
+
+        # Тяжёлая фаза (чтение тела + JSON-трансформация) ограничена семафором.
+        _heavy_sem.acquire()
+        acquired = True
+        body = _read_body(client, headers, rest)
+        rest = None
 
         if body and len(body) >= (1 << 20):
             had_large_body = True
 
         up_path = resolve_upstream_path(target)
         up_path_only = up_path.partition("?")[0]
-
-        skip = {
-            "host", "connection", "content-length", "transfer-encoding",
-            "expect", "accept-encoding", "keep-alive", "proxy-connection",
-            "te", "trailer", "upgrade",
-        }
-        up_headers = {}
-        has_ua = False
-        for k, v in req_headers:
-            lk = k.lower()
-            if lk in skip:
-                continue
-            if lk == "user-agent":
-                has_ua = True
-            up_headers[k] = v
-        if not has_ua:
-            up_headers["User-Agent"] = "agy-koi-anthropic-proxy/1.0"
-        up_headers["Accept-Encoding"] = "identity"
+        up_headers = _build_up_headers(req_headers)
 
         base_body = body
         new_body = body
@@ -890,12 +909,19 @@ def handle(client, client_address=None, server=None):
             resp_lines.append(f"Content-Length: {len(first_err)}")
             resp_lines.append("Connection: close")
             header_block = ("\r\n".join(resp_lines) + "\r\n\r\n").encode("latin-1")
+            if acquired:
+                _heavy_sem.release()
+                acquired = False
             client.sendall(header_block + first_err)
             return
 
         resp_lines.append("Transfer-Encoding: chunked")
         resp_lines.append("Connection: close")
         header_block = ("\r\n".join(resp_lines) + "\r\n\r\n").encode("latin-1")
+        # Тяжёлая фаза завершена (заголовки ответа получены) — освобождаем слот.
+        if acquired:
+            _heavy_sem.release()
+            acquired = False
         client.sendall(header_block)
         while True:
             try:
@@ -929,6 +955,11 @@ def handle(client, client_address=None, server=None):
     except Exception as exc:
         log(f"error: {type(exc).__name__}: {exc}")
     finally:
+        if acquired:
+            try:
+                _heavy_sem.release()
+            except Exception:
+                pass
         if conn is not None:
             try:
                 conn.close()
