@@ -37,6 +37,14 @@ IMAGE_LIMIT_STEPS = (6, 4, 2, 1)
 MAX_TOTAL_IMAGE_B64_BYTES = 3_000_000
 OMIT_IMAGE_TEXT = "[earlier image omitted to stay within provider image limit]"
 
+# Ограничение числа одновременно обрабатываемых тяжёлых запросов (чтение тела +
+# JSON-разбор/сжатие + ожидание заголовков ответа). Стриминг SSE сюда не входит
+# и после получения заголовков слот освобождается. Это не даёт 30 параллельным
+# запросам по 16 МБ разом раздуть RSS и вызвать cgroup sock_throttled.
+HEAVY_CONCURRENCY = 4
+
+_SSL_CTX = ssl.create_default_context()
+_heavy_sem = threading.Semaphore(HEAVY_CONCURRENCY)
 _log_lock = threading.Lock()
 _trim_lock = threading.Lock()
 
@@ -82,7 +90,7 @@ def log(msg):
 def _collect_image_slots(doc):
     """Собирает ссылки на все image-блоки в messages в порядке документа.
 
-    Каждый слот: (parent_obj, container_list_or_None, index_or_key, size_bytes).
+    Каждый слот: (parent_obj, container_list, index, size_bytes).
     Поддерживает как top-level content-list, так и image внутри tool_result.content.
     """
     slots = []
@@ -116,6 +124,8 @@ def _collect_image_slots(doc):
 def limit_images_in_doc(doc, max_images=IMAGE_LIMIT_STEPS[0], max_total_b64=MAX_TOTAL_IMAGE_B64_BYTES):
     """Оставляет только последние (самые свежие) изображения в пределах лимитов.
 
+    Вызывается монотонно с уменьшающимся max_images, поэтому уже заменённые
+    на текст изображения повторно не учитываются.
     Возвращает (kept, omitted).
     """
     slots = _collect_image_slots(doc)
@@ -193,28 +203,32 @@ def hoist_tool_result_images(doc):
     return hoisted
 
 
-def transform_request_body(path_only, body, max_images=IMAGE_LIMIT_STEPS[0]):
-    """Возвращает (new_body_bytes, note, image_count). """
-    if not body or path_only != "/v1/messages":
-        return body, "", 0
+def _serialize_doc(doc):
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def prepare_koi_doc(base_body):
+    """Разбирает тело /v1/messages один раз.
+
+    Возвращает (doc, hoisted, image_count, note) либо (None, 0, 0, "").
+    """
+    if not base_body:
+        return None, 0, 0, ""
     try:
-        doc = json.loads(body.decode("utf-8"))
+        doc = json.loads(base_body.decode("utf-8"))
     except Exception:
-        return body, "", 0
-    kept, omitted = limit_images_in_doc(doc, max_images=max_images)
+        return None, 0, 0, ""
     hoisted = hoist_tool_result_images(doc)
-    total_imgs = kept + omitted
-    if omitted <= 0 and hoisted <= 0:
-        return body, "", total_imgs
-    out = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    kept0, omitted0 = limit_images_in_doc(doc, max_images=IMAGE_LIMIT_STEPS[0])
+    total_imgs = kept0 + omitted0
     parts = []
-    if omitted:
-        parts.append(f"omitted {omitted} old image(s)")
-    if kept:
-        parts.append(f"kept {kept} image(s)")
+    if omitted0:
+        parts.append(f"omitted {omitted0} old image(s)")
+    if kept0:
+        parts.append(f"kept {kept0} image(s)")
     if hoisted:
         parts.append(f"hoisted {hoisted}")
-    return out, ", ".join(parts), total_imgs
+    return doc, hoisted, total_imgs, ", ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +268,8 @@ def _read_chunked(conn, buf):
         del work[:size + 2]
 
 
-def read_request(conn):
+def _read_head(conn):
+    """Читает только заголовки запроса. Возвращает (head, headers, rest)."""
     hdr_buf = bytearray()
     while b"\r\n\r\n" not in hdr_buf:
         chunk = conn.recv(65536)
@@ -267,8 +282,10 @@ def read_request(conn):
     head = bytes(hdr_buf[:sep])
     rest = bytearray(hdr_buf[sep + 4:])
     del hdr_buf
-    headers = head.decode("latin-1", "replace")
+    return head, head.decode("latin-1", "replace"), rest
 
+
+def _read_body(conn, headers, rest):
     length = 0
     is_chunked = False
     expect_100 = False
@@ -287,10 +304,10 @@ def read_request(conn):
     if is_chunked:
         body = _read_chunked(conn, rest)
         del rest
-        return head, headers, body
+        return body
 
     if length == 0:
-        return head, headers, b""
+        return b""
 
     while len(rest) < length:
         need = length - len(rest)
@@ -300,7 +317,7 @@ def read_request(conn):
         rest.extend(chunk)
     if len(rest) > length:
         del rest[length:]
-    return head, headers, rest
+    return rest
 
 
 def parse_header_lines(head_bytes):
@@ -340,8 +357,7 @@ def _send_healthz(client):
 
 
 def _connect_upstream():
-    ctx = ssl.create_default_context()
-    conn = http.client.HTTPSConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=300, context=ctx)
+    conn = http.client.HTTPSConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=300, context=_SSL_CTX)
     conn.connect()
     try:
         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -350,60 +366,84 @@ def _connect_upstream():
     return conn
 
 
+def _build_up_headers(req_headers):
+    skip = {
+        "host", "connection", "content-length", "transfer-encoding",
+        "expect", "accept-encoding", "keep-alive", "proxy-connection",
+        "te", "trailer", "upgrade",
+    }
+    up_headers = {}
+    has_ua = False
+    for k, v in req_headers:
+        lk = k.lower()
+        if lk in skip:
+            continue
+        if lk == "user-agent":
+            has_ua = True
+        up_headers[k] = v
+    if not has_ua:
+        up_headers["User-Agent"] = "agy-koi-anthropic-proxy/1.0"
+    up_headers["Accept-Encoding"] = "identity"
+    return up_headers
+
+
 def handle(client, client_address=None, server=None):
     conn = None
+    acquired = False
     had_large_body = False
+    body = None
+    base_body = None
+    new_body = None
+    doc = None
     try:
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         client.settimeout(300)
-        head, headers_raw, body = read_request(client)
+        head, headers, rest = _read_head(client)
         if head is None:
             return
         method, target, req_headers = parse_header_lines(head)
-
         path_only = target.partition("?")[0]
         if method == "GET" and path_only == "/healthz":
             _send_healthz(client)
             return
 
+        # Тяжёлая фаза (чтение тела + JSON-трансформация) ограничена семафором,
+        # чтобы одновременные 16 МБ запросы не выбивали cgroup по памяти.
+        _heavy_sem.acquire()
+        acquired = True
+
+        body = _read_body(client, headers, rest)
+        rest = None
         if body and len(body) >= (1 << 20):
             had_large_body = True
 
         up_path = resolve_upstream_path(target)
         up_path_only = up_path.partition("?")[0]
-
-        skip = {
-            "host", "connection", "content-length", "transfer-encoding",
-            "expect", "accept-encoding", "keep-alive", "proxy-connection",
-            "te", "trailer", "upgrade",
-        }
-        up_headers = {}
-        has_ua = False
-        for k, v in req_headers:
-            lk = k.lower()
-            if lk in skip:
-                continue
-            if lk == "user-agent":
-                has_ua = True
-            up_headers[k] = v
-        if not has_ua:
-            up_headers["User-Agent"] = "agy-koi-anthropic-proxy/1.0"
-        up_headers["Accept-Encoding"] = "identity"
+        up_headers = _build_up_headers(req_headers)
 
         base_body = body
         new_body = body
-        note = ""
+        is_koi_messages = method == "POST" and bool(base_body) and up_path_only == "/v1/messages"
+        if is_koi_messages:
+            doc, _hoisted, _imgs, note = prepare_koi_doc(base_body)
+            if doc is not None:
+                new_body = _serialize_doc(doc)
+                if note:
+                    log(f"{method} {path_only}: {note} ({len(base_body)} -> {len(new_body)} bytes)")
+
         resp = None
         status = 0
         first_err = b""
 
         for attempt, max_imgs in enumerate(IMAGE_LIMIT_STEPS):
-            if method == "POST" and base_body:
-                new_body, note, _ = transform_request_body(up_path_only, base_body, max_images=max_imgs)
-                if note:
-                    log(f"{method} {path_only}: {note} ({len(base_body)} -> {len(new_body)} bytes)")
-            else:
-                new_body = base_body
+            if attempt > 0 and doc is not None:
+                kept, omitted = limit_images_in_doc(doc, max_images=max_imgs)
+                new_body = _serialize_doc(doc)
+                if omitted:
+                    log(
+                        f"{method} {path_only}: omitted {omitted} old image(s), kept {kept} image(s) "
+                        f"({len(base_body)} -> {len(new_body)} bytes)"
+                    )
             conn = _connect_upstream()
             body_to_send = new_body if method in ("POST", "PUT", "PATCH") or new_body else None
             conn.request(method, up_path, body=body_to_send, headers=up_headers)
@@ -445,9 +485,13 @@ def handle(client, client_address=None, server=None):
                 continue
             resp_lines.append(f"{k}: {v}")
 
-        # Освобождаем буферы запроса до долгого SSE-стрима.
+        # Освобождаем тяжёлый слот и буферы запроса до долгого SSE-стрима.
+        _heavy_sem.release()
+        acquired = False
         body = None
+        base_body = None
         new_body = None
+        doc = None
         if had_large_body:
             maybe_trim_heap()
 
@@ -471,6 +515,12 @@ def handle(client, client_address=None, server=None):
     except Exception as exc:
         log(f"error: {type(exc).__name__}: {exc}")
     finally:
+        if acquired:
+            _heavy_sem.release()
+        body = None
+        base_body = None
+        new_body = None
+        doc = None
         if conn is not None:
             try:
                 conn.close()
@@ -487,7 +537,7 @@ def handle(client, client_address=None, server=None):
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
-    request_queue_size = 128
+    request_queue_size = 512
 
 
 if __name__ == "__main__":
