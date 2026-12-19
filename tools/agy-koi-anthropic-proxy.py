@@ -728,9 +728,8 @@ def handle(client, client_address=None, server=None):
             _send_healthz(client)
             return
 
-        # Тяжёлая фаза (чтение тела + JSON-трансформация) ограничена семафором.
-        _heavy_sem.acquire()
-        acquired = True
+        # Сначала принимаем тело целиком, чтобы шлюз не блокировался на записи
+        # (иначе его POLLOUT-таймаут даёт 503 socket write timed out).
         body = _read_body(client, headers, rest)
         rest = None
 
@@ -769,9 +768,16 @@ def handle(client, client_address=None, server=None):
             max_imgs = 0 if force_zero else steps[min(step_pos, len(steps) - 1)]
             attempts += 1
             if method == "POST" and base_body:
-                new_body, note, kept = transform_request_body(
-                    up_path_only, base_body, max_images=max_imgs, body_limit=body_limit
-                )
+                # Тяжёлая фаза (JSON-разбор/сжатие) ограничена семафором.
+                _heavy_sem.acquire()
+                acquired = True
+                try:
+                    new_body, note, kept = transform_request_body(
+                        up_path_only, base_body, max_images=max_imgs, body_limit=body_limit
+                    )
+                finally:
+                    _heavy_sem.release()
+                    acquired = False
                 if note:
                     log(
                         f"{method} {path_only} [{model}] try#{attempts} max_imgs={max_imgs}: "
