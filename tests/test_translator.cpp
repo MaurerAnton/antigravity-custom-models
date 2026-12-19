@@ -460,6 +460,19 @@ AGYCM_TEST(koicompute_docs_limits_max_reasoning_and_vision) {
     REQUIRE_EQ((*req)["max_tokens"].as_int(), std::int64_t{131072});
     REQUIRE_EQ((*req)["reasoning_effort"].as_string(), "max");
     REQUIRE_EQ((*req)["prompt_cache_key"].as_string(), "koi-scope-1");
+
+    // A crude char-based estimate over the context window must not collapse
+    // max_tokens to 1024: local proxy/shrinker may trim the real prompt, and
+    // an upstream provider will enforce its own actual token limit.
+    opts.approx_input_tokens = 1215046;
+    REQUIRE_EQ(resolve_max_output_tokens(sample_gemini_req(), opts), 131072);
+    auto req_over = gemini_to_anthropic(sample_gemini_req(), opts);
+    REQUIRE(req_over.has_value());
+    REQUIRE_EQ((*req_over)["max_tokens"].as_int(), std::int64_t{131072});
+
+    // Normal headroom clamping still applies when the estimate fits comfortably.
+    opts.approx_input_tokens = 1000000;
+    REQUIRE_EQ(resolve_max_output_tokens(sample_gemini_req(), opts), 46528);
 }
 
 int main() { return agycm::test::run_all(); }

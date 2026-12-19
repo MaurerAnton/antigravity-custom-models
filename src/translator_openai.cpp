@@ -440,9 +440,17 @@ int resolve_max_output_tokens(const JsonValue& gemini_req, const TranslateOption
     if (opts.model.context_window > 0 && opts.approx_input_tokens > 0) {
         int margin = std::min(2048, std::max(256, opts.approx_input_tokens / 20));
         int headroom = opts.model.context_window - opts.approx_input_tokens - margin;
-        int floor_val = std::min(1024, max_out);
-        if (headroom < floor_val) headroom = floor_val;
-        if (max_out > headroom) max_out = headroom;
+        // Only clamp when the rough char-based estimate still leaves headroom.
+        // If the estimate alone exceeds the context window, forcing max_tokens
+        // down to a tiny floor cannot make the request fit and only guarantees
+        // truncated replies (e.g. Antigravity turns failing at 1024 tokens).
+        // Keep the requested/model output budget and let the upstream enforce
+        // its real token limit (local proxies may shrink the prompt first).
+        if (headroom > 0) {
+            int floor_val = std::min(1024, max_out);
+            if (headroom < floor_val) headroom = floor_val;
+            if (max_out > headroom) max_out = headroom;
+        }
     }
     return std::max(256, max_out);
 }
