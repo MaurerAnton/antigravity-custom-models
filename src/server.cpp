@@ -112,6 +112,22 @@ HttpHeaders build_provider_headers(const ProviderConfig& p) {
     return h;
 }
 
+int count_provider_images(const JsonValue& value) {
+    if (value.is_array()) {
+        int count = 0;
+        for (const auto& item : value.as_array()) count += count_provider_images(item);
+        return count;
+    }
+    if (!value.is_object()) return 0;
+    int count = 0;
+    if (const auto* type = value.find("type"); type && type->is_string()) {
+        const auto t = type->as_string_view();
+        if (t == "image_url" || t == "input_image" || t == "image") ++count;
+    }
+    for (const auto& [_, child] : value.as_object()) count += count_provider_images(child);
+    return count;
+}
+
 bool should_fallback_status(const RoutingConfig& rt, int status) {
     if (status == 0 || status >= 500 || status == 402 || status == 408 || status == 429) return true;
     for (const auto& rule : rt.fallback_on_statuses) {
@@ -997,6 +1013,11 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
         api_path = "/api/v1/" + api_path.substr(5);
     }
 
+    if (api_path == "/api/v1/monitor" && req.method == "GET") {
+        write_json_resp(writer, 200, monitor_.snapshot(get_query_param(req.query, "chat")));
+        return;
+    }
+
     if (api_path == "/api/v1/overview" && req.method == "GET") {
         Config cfg = store_.get();
         const auto now_steady = std::chrono::steady_clock::now();
@@ -1070,12 +1091,16 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
                     {"providerId", ev.provider_id},
                     {"routeReason", ev.route_reason},
                     {"subagentMode", ev.subagent_mode},
+                    {"chatId", ev.chat_id},
                     {"viaCloudCode", ev.via_cloudcode},
                     {"stream", ev.stream},
                     {"status", ev.status},
                     {"inputTokens", ev.input_tokens},
                     {"outputTokens", ev.output_tokens},
                     {"cacheReadTokens", ev.cache_read_tokens},
+                    {"reasoningTokens", ev.reasoning_tokens},
+                    {"imagesSent", ev.images_sent},
+                    {"ttftMs", ev.ttft_ms},
                     {"latencyMs", ev.latency_ms},
                     {"error", ev.error},
                 }));
@@ -1295,6 +1320,7 @@ void GatewayServer::handle_admin_api(const HttpRequest& req, StreamWriter& write
         provider_req_counts_.clear();
         provider_req_times_.clear();
         recent_events_.clear();
+        monitor_.reset();
         write_json_resp(writer, 200, JsonValue::object({{"ok", true}}));
         return;
     }
@@ -1513,9 +1539,13 @@ void GatewayServer::handle_cloudcode(const HttpRequest& req, StreamWriter& write
                 return std::nullopt;
             };
             const bool bridge_active = cfg.routing.subagents.inject_invoke_subagent_bridge && !index.empty();
-            prep = bridge_active
-                       ? subagent_bridge_.prepare_request_in_place(gemini_node, cfg, resolve_fn)
-                       : SubagentBridge::PreparedRequest{};
+            if (bridge_active) {
+                prep = subagent_bridge_.prepare_request_in_place(gemini_node, cfg, resolve_fn);
+            } else {
+                prep = SubagentBridge::PreparedRequest{};
+                // Monitoring still needs the per-chat scope even when the invoke_subagent bridge is off.
+                prep.conversation_scope = SubagentBridge::extract_conversation_scope(gemini_node);
+            }
             sig = extract_request_signals(gemini_node);
 
             // Check whether this native CloudCode generation call is a subagent that must be
@@ -1685,6 +1715,17 @@ void GatewayServer::execute_custom_plan(
     auto start_steady = std::chrono::steady_clock::now();
     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::system_clock::now().time_since_epoch()).count();
+    auto monitor_handle = monitor_.begin_request(
+        prep.conversation_scope, requested_model, is_stream, logical_is_subagent);
+    auto elapsed_ms = [&]() -> std::int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - start_steady).count();
+    };
+    auto finish_monitor = [&](int status, const UsageSnapshot& usage, std::int64_t latency_ms,
+                              std::string_view error) {
+        monitor_.finish_request(monitor_handle, status, usage.input_tokens, usage.output_tokens,
+                                usage.thought_tokens, usage.cache_read_tokens, latency_ms, error);
+    };
 
     int last_status = 502;
     std::string last_error = "all configured custom model targets failed";
@@ -1705,17 +1746,26 @@ void GatewayServer::execute_custom_plan(
 
     for (std::size_t idx = 0; idx < targets.size(); ++idx) {
         const auto& target = targets[idx];
-        if (writer.cancelled && writer.cancelled->load()) return;
+        if (writer.cancelled && writer.cancelled->load()) {
+            finish_monitor(499, UsageSnapshot{}, elapsed_ms(), "client cancelled");
+            return;
+        }
         if (idx > 0 && !guard_.allow_provider(target.provider.id)) continue;
 
         ProviderAttemptResult res;
         long long latency = 0;
         int max_attempts = (idx == 0) ? 4 : 2;
         for (int attempt = 0; attempt < max_attempts; ++attempt) {
-            if (writer.cancelled && writer.cancelled->load()) return;
+            if (writer.cancelled && writer.cancelled->load()) {
+                finish_monitor(499, UsageSnapshot{}, elapsed_ms(), "client cancelled");
+                return;
+            }
             if (target.provider.max_rpm > 0) {
                 auto slot = guard_.wait_provider_slot(target.provider.id, target.provider.max_rpm, writer.cancelled);
-                if (slot == SlotWaitStatus::Cancelled) return;
+                if (slot == SlotWaitStatus::Cancelled) {
+                    finish_monitor(499, UsageSnapshot{}, elapsed_ms(), "client cancelled");
+                    return;
+                }
                 if (slot == SlotWaitStatus::BalanceExhausted) {
                     res = ProviderAttemptResult{};
                     res.status = 402;
@@ -1724,9 +1774,12 @@ void GatewayServer::execute_custom_plan(
                 }
             }
 
+            monitor_.set_target(
+                monitor_handle, target.ref, target.model.id, target.model.name,
+                target.provider.id, target.provider.name, target.reason);
             res = call_provider_target(
                 cfg, target, gemini_req, prep, index, sig.approx_input_tokens,
-                is_stream, want_sse, cloud_envelope, writer);
+                is_stream, want_sse, cloud_envelope, monitor_handle, writer);
 
             latency = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - start_steady).count();
@@ -1746,7 +1799,10 @@ void GatewayServer::execute_custom_plan(
                     const int base_ms = std::min(6500, 1200 + attempt * 900);
                     const int jitter_ms = static_cast<int>((std::hash<std::string>{}(req_id) >> (attempt * 3)) % 600);
                     sleep_cancelable_ms(base_ms + jitter_ms);
-                    if (writer.cancelled && writer.cancelled->load()) return;
+                    if (writer.cancelled && writer.cancelled->load()) {
+                        finish_monitor(499, UsageSnapshot{}, elapsed_ms(), "client cancelled");
+                        return;
+                    }
                     continue;
                 }
                 break;
@@ -1762,14 +1818,20 @@ void GatewayServer::execute_custom_plan(
                     const int base_ms = 900 + attempt * 1400;
                     const int jitter_ms = static_cast<int>((std::hash<std::string>{}(req_id) >> (attempt * 3 + 1)) % 500);
                     sleep_cancelable_ms(base_ms + jitter_ms);
-                    if (writer.cancelled && writer.cancelled->load()) return;
+                    if (writer.cancelled && writer.cancelled->load()) {
+                        finish_monitor(499, UsageSnapshot{}, elapsed_ms(), "client cancelled");
+                        return;
+                    }
                     continue;
                 }
                 break;
             }
             if (attempt + 1 < max_attempts && transient_pre_commit) {
                 sleep_cancelable_ms(600);
-                if (writer.cancelled && writer.cancelled->load()) return;
+                if (writer.cancelled && writer.cancelled->load()) {
+                    finish_monitor(499, UsageSnapshot{}, elapsed_ms(), "client cancelled");
+                    return;
+                }
                 continue;
             }
             break;
@@ -1789,6 +1851,10 @@ void GatewayServer::execute_custom_plan(
                 std::scoped_lock lk(telemetry_mu_);
                 ++balance_failover_requests_;
             }
+            monitor_.set_target(
+                monitor_handle, target.ref, target.model.id, target.model.name,
+                target.provider.id, target.provider.name, route_reason);
+            const int ev_status = res.status > 0 ? res.status : 200;
             record_event(TelemetryEvent{
                 .id = req_id,
                 .timestamp_ms = now_ms,
@@ -1799,12 +1865,17 @@ void GatewayServer::execute_custom_plan(
                 .subagent_mode = target.subagent_mode,
                 .via_cloudcode = cloud_envelope,
                 .stream = is_stream,
-                .status = res.status > 0 ? res.status : 200,
+                .status = ev_status,
                 .input_tokens = res.usage.input_tokens,
                 .output_tokens = res.usage.output_tokens,
                 .cache_read_tokens = res.usage.cache_read_tokens,
+                .reasoning_tokens = res.usage.thought_tokens,
+                .images_sent = monitor_.request_images_sent(monitor_handle),
+                .chat_id = monitor_handle.chat_id,
+                .ttft_ms = monitor_.request_ttft_ms(monitor_handle),
                 .latency_ms = latency,
             });
+            finish_monitor(ev_status, res.usage, latency, {});
             return;
         }
 
@@ -1833,14 +1904,22 @@ void GatewayServer::execute_custom_plan(
             .via_cloudcode = cloud_envelope,
             .stream = is_stream,
             .status = last_status,
+            .reasoning_tokens = res.usage.thought_tokens,
+            .images_sent = monitor_.request_images_sent(monitor_handle),
+            .chat_id = monitor_handle.chat_id,
+            .ttft_ms = monitor_.request_ttft_ms(monitor_handle),
             .latency_ms = latency,
             .error = safe_err,
         });
 
-        if (res.stream_committed) return;
+        if (res.stream_committed) {
+            finish_monitor(last_status, res.usage, latency, safe_err);
+            return;
+        }
         if (!balance_exhausted && !should_fallback_status(cfg.routing, last_status)) break;
     }
 
+    finish_monitor(last_status, UsageSnapshot{}, elapsed_ms(), last_error);
     write_gemini_error(writer, last_status, last_error);
 }
 
@@ -1854,6 +1933,7 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
     bool is_stream,
     bool want_sse,
     bool cloud_envelope,
+    const TrafficMonitor::RequestHandle& monitor_handle,
     StreamWriter& writer) {
 
     ProviderAttemptResult res;
@@ -1870,6 +1950,7 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
     };
 
     std::string body_str;
+    int images_sent = 0;
     {
         std::expected<JsonValue, std::string> req_payload;
         switch (target.provider.api) {
@@ -1889,8 +1970,10 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
             res.error = "request translation failed: " + req_payload.error();
             return res;
         }
+        images_sent = count_provider_images(*req_payload);
         body_str = req_payload->dump();
     }  // Release translated JSON DOM before upstream streaming wait
+    monitor_.note_images_sent(monitor_handle, images_sent);
 
     std::string endpoint = resolve_provider_endpoint(target.provider);
     HttpHeaders hdrs = build_provider_headers(target.provider);
@@ -1946,6 +2029,7 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
             return res;
         }
         res.usage = translated->second;
+        monitor_.observe_gemini_chunk(monitor_handle, translated->first);
         JsonValue final_g = maybe_rewrite_out(translated->first);
         JsonValue out_payload = cloud_envelope ? wrap_cloudcode_response(final_g) : final_g;
         write_json_resp(writer, 200, out_payload);
@@ -1964,6 +2048,7 @@ GatewayServer::ProviderAttemptResult GatewayServer::call_provider_target(
     std::string stream_err;
 
     auto emit_gemini_chunk = [&](const JsonValue& g_chunk) {
+        monitor_.observe_gemini_chunk(monitor_handle, g_chunk);
         if (!res.stream_committed) {
             HttpHeaders out_h;
             set_header(out_h, "Content-Type", want_sse ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");

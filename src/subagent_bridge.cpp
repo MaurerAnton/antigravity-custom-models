@@ -32,7 +32,7 @@ bool is_valid_token_chars(std::string_view tok) {
     return true;
 }
 
-std::string extract_conversation_scope(const JsonValue& gemini_req) {
+std::string extract_conversation_scope_impl(const JsonValue& gemini_req) {
     if (const auto* labels = gemini_req.find("labels"); labels && labels->is_object()) {
         if (const auto* cid = labels->find("cascade_id"); cid && cid->is_string() && !cid->as_string_view().empty()) {
             return "cascade:" + cid->as_string();
@@ -62,6 +62,10 @@ bool relax_model_property(JsonValue* prop_obj) {
 
 SubagentBridge::SubagentBridge(std::chrono::seconds ttl, std::size_t max_entries)
     : ttl_(ttl), max_entries_(max_entries) {}
+
+std::string SubagentBridge::extract_conversation_scope(const JsonValue& gemini_req) {
+    return extract_conversation_scope_impl(gemini_req);
+}
 
 void SubagentBridge::clear() {
     std::scoped_lock lk(mu_);
@@ -152,7 +156,7 @@ SubagentBridge::PreparedRequest SubagentBridge::prepare_request_in_place(
     const ModelResolver& resolve_custom_model) {
 
     PreparedRequest out;
-    out.conversation_scope = extract_conversation_scope(gemini_req);
+    out.conversation_scope = extract_conversation_scope_impl(gemini_req);
 
     if (!cfg.routing.subagents.inject_invoke_subagent_bridge) {
         return out;

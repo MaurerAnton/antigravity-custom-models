@@ -1155,4 +1155,252 @@ AGYCM_TEST(upstream_429_retries_same_provider_before_failover) {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+
+AGYCM_TEST(monitor_endpoint_reports_live_chat_working_model_reasoning_ttft_and_images) {
+    std::atomic<int> upstream_hits{0};
+    std::string last_upstream_body;
+    std::mutex body_mu;
+
+    MockUpstreamServer mock_openai([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            ++upstream_hits;
+            {
+                std::scoped_lock lk(body_mu);
+                last_upstream_body = req.body;
+            }
+            r.status = 200;
+            r.headers.emplace("Content-Type", "text/event-stream");
+            r.body =
+                "data: {\"id\":\"chatcmpl-mon\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hidden reasoning from upstream\"}}]}\n\n"
+                "data: {\"id\":\"chatcmpl-mon\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Visible final answer\"}}]}\n\n"
+                "data: {\"id\":\"chatcmpl-mon\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":10},\"completion_tokens_details\":{\"reasoning_tokens\":9}}}\n\n"
+                "data: [DONE]\n\n";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+    mock_openai.start();
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / ("agycm_mon_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+    ConfigStore store(tmp_dir / "config.json");
+
+    Config cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.routing.fallback_enabled = false;
+
+    ProviderConfig prov;
+    prov.id = "mockprov";
+    prov.name = "Mock Provider";
+    prov.api = ApiDialect::OpenAIChat;
+    prov.base_url = mock_openai.base_url() + "/v1";
+    prov.api_key = "sk-test-monitor";
+    prov.preserve_reasoning = true;
+    ModelConfig model;
+    model.id = "mock-model";
+    model.name = "Mock Working Model";
+    model.reasoning = true;
+    model.supports_images = true;
+    prov.models.push_back(model);
+    cfg.providers.push_back(prov);
+    REQUIRE(store.save(cfg).has_value());
+
+    GatewayServer server(store, tmp_dir / "certs");
+    REQUIRE(server.start().has_value());
+    std::string gw = "http://127.0.0.1:" + std::to_string(server.bound_port());
+
+    HttpClient client;
+    HttpClientOptions copts;
+    copts.allow_insecure_lan = true;
+
+    std::string req_body = R"({
+        "labels": {"cascade_id": "chat-monitor-1"},
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"text": "Describe this image"},
+                {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+            ]
+        }]
+    })";
+    auto resp = client.request(
+        "POST", gw + "/v1beta/models/mockprov/mock-model:streamGenerateContent?alt=sse",
+        {{"Content-Type", "application/json"}}, req_body, copts);
+    REQUIRE(resp.has_value());
+    REQUIRE_EQ(resp->status, 200);
+    REQUIRE(resp->body.find("hidden reasoning from upstream") != std::string::npos);
+    REQUIRE(resp->body.find("Visible final answer") != std::string::npos);
+    REQUIRE(resp->body.find("\"thought\":true") != std::string::npos);
+    REQUIRE_EQ(upstream_hits.load(), 1);
+    {
+        std::scoped_lock lk(body_mu);
+        auto up = parse_json(last_upstream_body);
+        REQUIRE(up.has_value());
+        REQUIRE(last_upstream_body.find("image_url") != std::string::npos);
+    }
+
+    auto mon_res = client.request("GET", gw + "/api/v1/monitor?chat=cascade%3Achat-monitor-1", {}, "", copts);
+    REQUIRE(mon_res.has_value());
+    REQUIRE_EQ(mon_res->status, 200);
+    auto mon = parse_json(mon_res->body);
+    REQUIRE(mon.has_value());
+    REQUIRE((*mon)["ok"].as_bool());
+    REQUIRE_EQ((*mon)["selectedChatId"].as_string(), "cascade:chat-monitor-1");
+    REQUIRE_EQ((*mon)["chatCount"].as_int(), std::int64_t{1});
+    REQUIRE_EQ((*mon)["all"]["requestsTotal"].as_int(), std::int64_t{1});
+    REQUIRE_EQ((*mon)["all"]["requestsOk"].as_int(), std::int64_t{1});
+    REQUIRE_EQ((*mon)["all"]["active"].as_int(), std::int64_t{0});
+    REQUIRE((*mon)["all"]["recentTokensPerSec"].as_double() > 0.0);
+    REQUIRE((*mon)["all"]["imagesPerMin"].as_double() > 0.0);
+    REQUIRE_EQ((*mon)["all"]["imagesTotal"].as_int(), std::int64_t{1});
+
+    const auto& chat = (*mon)["chat"];
+    REQUIRE_EQ(chat["id"].as_string(), "cascade:chat-monitor-1");
+    REQUIRE_EQ(chat["selectedModel"].as_string(), "mockprov/mock-model");
+    REQUIRE_EQ(chat["workingModel"].as_string(), "mock-model");
+    REQUIRE_EQ(chat["workingModelName"].as_string(), "Mock Working Model");
+    REQUIRE_EQ(chat["workingTargetRef"].as_string(), "mockprov/mock-model");
+    REQUIRE_EQ(chat["workingProvider"].as_string(), "mockprov");
+    REQUIRE_EQ(chat["workingProviderName"].as_string(), "Mock Provider");
+    REQUIRE_EQ(chat["reasoningText"].as_string(), "hidden reasoning from upstream");
+    REQUIRE_EQ(chat["reasoningBytes"].as_int(),
+               static_cast<std::int64_t>(std::string_view("hidden reasoning from upstream").size()));
+    REQUIRE(!chat["reasoningActive"].as_bool());
+    REQUIRE(chat["ttftCount"].as_int() >= 1);
+    REQUIRE(chat["ttftAvgMs"].as_double() >= 0.0);
+    REQUIRE_EQ(chat["outputTokens"].as_int(), std::int64_t{14});
+    REQUIRE_EQ(chat["reasoningTokens"].as_int(), std::int64_t{9});
+    REQUIRE_EQ(chat["cacheReadTokens"].as_int(), std::int64_t{10});
+    REQUIRE_EQ(chat["imagesTotal"].as_int(), std::int64_t{1});
+    REQUIRE(chat["imagesPerMin"].as_double() > 0.0);
+    REQUIRE_EQ(chat["tokensPerSec"].as_double(), 0.0);
+
+    // Sidecar-compatible alias also resolves scoped chat selection.
+    auto alias_res = client.request("GET", gw + "/api/monitor?chat=cascade%3Achat-monitor-1", {}, "", copts);
+    REQUIRE(alias_res.has_value());
+    REQUIRE_EQ(alias_res->status, 200);
+    auto alias_j = parse_json(alias_res->body);
+    REQUIRE(alias_j.has_value());
+    REQUIRE_EQ((*alias_j)["selectedChatId"].as_string(), "cascade:chat-monitor-1");
+
+    // Unified /overview recent event now exposes chat id, TTFT, reasoning tokens and images sent.
+    auto ov_res = client.request("GET", gw + "/api/overview", {}, "", copts);
+    REQUIRE(ov_res.has_value());
+    REQUIRE_EQ(ov_res->status, 200);
+    auto ov = parse_json(ov_res->body);
+    REQUIRE(ov.has_value());
+    const auto& recent = (*ov)["recent"].as_array();
+    REQUIRE(!recent.empty());
+    REQUIRE_EQ(recent.back()["chatId"].as_string(), "cascade:chat-monitor-1");
+    REQUIRE_EQ(recent.back()["targetRef"].as_string(), "mockprov/mock-model");
+    REQUIRE_EQ(recent.back()["imagesSent"].as_int(), std::int64_t{1});
+    REQUIRE_EQ(recent.back()["reasoningTokens"].as_int(), std::int64_t{9});
+    REQUIRE(recent.back()["ttftMs"].as_int() >= 0);
+
+    // Reset stats also clears the in-memory monitor/reasoning buffers.
+    auto rst = client.request("POST", gw + "/api/v1/metrics/reset", {{"Content-Type", "application/json"}}, "{}", copts);
+    REQUIRE(rst.has_value());
+    REQUIRE_EQ(rst->status, 200);
+    auto after_reset = parse_json(client.request("GET", gw + "/api/v1/monitor", {}, "", copts)->body);
+    REQUIRE(after_reset.has_value());
+    REQUIRE_EQ((*after_reset)["chatCount"].as_int(), std::int64_t{0});
+    REQUIRE((*after_reset)["chat"].is_null());
+
+    server.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+AGYCM_TEST(monitor_cloudcode_reports_selected_vs_working_model_and_scope_with_bridge_off) {
+    MockUpstreamServer mock_openai([&](const HttpRequest& req) -> HttpResponse {
+        HttpResponse r;
+        if (req.path == "/v1/chat/completions") {
+            r.status = 200;
+            r.headers.emplace("Content-Type", "text/event-stream");
+            r.body =
+                "data: {\"id\":\"chatcmpl-cc\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"CloudCode routed\"}}]}\n\n"
+                "data: {\"id\":\"chatcmpl-cc\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\n"
+                "data: [DONE]\n\n";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+    mock_openai.start();
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / ("agycm_mon_cc_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+    ConfigStore store(tmp_dir / "config.json");
+
+    Config cfg;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.routing.fallback_enabled = false;
+    cfg.routing.subagents.force_all_subagents = true;
+    cfg.routing.subagents.default_model = "mockprov/mock-model";
+    cfg.routing.subagents.intercept_cloudcode_subagents = true;
+    cfg.routing.subagents.inject_invoke_subagent_bridge = false;
+
+    ProviderConfig prov;
+    prov.id = "mockprov";
+    prov.name = "Mock Provider";
+    prov.api = ApiDialect::OpenAIChat;
+    prov.base_url = mock_openai.base_url() + "/v1";
+    prov.api_key = "sk-test-monitor";
+    ModelConfig model;
+    model.id = "mock-model";
+    model.name = "Mock Working Model";
+    model.reasoning = true;
+    prov.models.push_back(model);
+    cfg.providers.push_back(prov);
+    REQUIRE(store.save(cfg).has_value());
+
+    GatewayServer server(store, tmp_dir / "certs");
+    REQUIRE(server.start().has_value());
+    std::string gw = "http://127.0.0.1:" + std::to_string(server.bound_port());
+
+    HttpClient client;
+    HttpClientOptions copts;
+    copts.allow_insecure_lan = true;
+    const std::string req_body = R"({
+        "model": "gemini-4-flash",
+        "request": {
+            "labels": {"cascade_id": "cc-chat-1"},
+            "systemInstruction": {"parts": [{"text": "You are a research subagent."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Route me"}]}]
+        }
+    })";
+    auto resp = client.request(
+        "POST", gw + "/v1internal:streamGenerateContent?alt=sse",
+        {{"Content-Type", "application/json"}}, req_body, copts);
+    REQUIRE(resp.has_value());
+    REQUIRE_EQ(resp->status, 200);
+    REQUIRE(resp->body.find("CloudCode routed") != std::string::npos);
+
+    auto mon_res = client.request("GET", gw + "/api/v1/monitor?chat=cascade%3Acc-chat-1", {}, "", copts);
+    REQUIRE(mon_res.has_value());
+    REQUIRE_EQ(mon_res->status, 200);
+    auto mon = parse_json(mon_res->body);
+    REQUIRE(mon.has_value());
+    REQUIRE_EQ((*mon)["selectedChatId"].as_string(), "cascade:cc-chat-1");
+    const auto& chat = (*mon)["chat"];
+    REQUIRE_EQ(chat["selectedModel"].as_string(), "gemini-4-flash");
+    REQUIRE_EQ(chat["workingModel"].as_string(), "mock-model");
+    REQUIRE_EQ(chat["workingModelName"].as_string(), "Mock Working Model");
+    REQUIRE_EQ(chat["workingTargetRef"].as_string(), "mockprov/mock-model");
+    REQUIRE_EQ(chat["workingProvider"].as_string(), "mockprov");
+    REQUIRE_EQ(chat["workingProviderName"].as_string(), "Mock Provider");
+    REQUIRE_EQ(chat["routeReason"].as_string(), "subagent:force-all");
+    REQUIRE_EQ(chat["requestsTotal"].as_int(), std::int64_t{1});
+    REQUIRE_EQ(chat["requestsOk"].as_int(), std::int64_t{1});
+    REQUIRE_EQ(chat["outputTokens"].as_int(), std::int64_t{5});
+
+    server.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 int main() { return agycm::test::run_all(); }

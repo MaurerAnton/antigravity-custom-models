@@ -31,6 +31,7 @@ Its primary focus is **first-class subagent routing**: with a single option (**F
   - Peeks the first byte on each socket to multiplex plain HTTP/1.1, TLS 1.2/1.3 (auto-generated local ECDSA P-256 CA + combined `ca-bundle.pem`), and HTTP/2 (`libnghttp2`).
 - **In-App Antigravity Sidecar UI, Browser UI, CLI & Read-Only MCP Server**
   - Manage providers, models, and the **Force All Subagents** toggle inside Antigravity's Auxiliary Pane (`Custom Models`), in any browser at `http://127.0.0.1:24190/ui`, or via the `agy-custom-models` CLI.
+  - The **Activity & Status** tab includes a live chat monitor: aggregate output tokens/sec, average TTFT (all chats and selected chat), images sent/min, hidden streamed reasoning, and the selected vs. actually working model/provider for each chat.
   - Includes a strictly read-only stdio MCP server (`agy-custom-models mcp`) exposing `cm_status`, `cm_models`, and `cm_subagent_routes`.
 
 ---
@@ -175,7 +176,7 @@ See the step-by-step Linux/systemd installation guide in [**`docs/REQUEST_SHRINK
 - **Loopback-only binding:** Non-loopback listen hosts (such as `0.0.0.0`) are rejected at both config load and save time.
 - **Admin API protections:** Validates loopback `Host` (DNS rebinding defense), blocks `Sec-Fetch-Site: cross-site`, and validates loopback `Origin`.
 - **SSRF & credential hygiene:** Remote upstream URLs require `https://` unless `allowInsecureLan` is explicitly enabled; cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`) are blocked; cross-host redirects strip auth headers and cannot pivot into loopback/private networks; API keys are stored locally in `0600` config files and redacted in API output.
-- **No prompt logging:** Prompts and responses are never written to disk.
+- **No prompt logging:** Prompts and responses are never written to disk. Live monitor and reasoning data are bounded in memory only and are cleared on metrics reset or process restart.
 
 ---
 

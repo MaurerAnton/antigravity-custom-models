@@ -7,6 +7,7 @@
 #include "agycm/crypto_tls.hpp"
 #include "agycm/http_client.hpp"
 #include "agycm/http_types.hpp"
+#include "agycm/monitor.hpp"
 #include "agycm/router.hpp"
 #include "agycm/subagent_bridge.hpp"
 #include "agycm/translator.hpp"
@@ -38,6 +39,10 @@ struct TelemetryEvent {
     int input_tokens = 0;
     int output_tokens = 0;
     int cache_read_tokens = 0;
+    int reasoning_tokens = 0;
+    int images_sent = 0;
+    std::string chat_id;
+    std::int64_t ttft_ms = 0;
     std::int64_t latency_ms = 0;
     std::string error;
 };
@@ -79,6 +84,7 @@ private:
     RequestGuard guard_;
     ReplayCache replay_cache_;
     SubagentBridge subagent_bridge_;
+    TrafficMonitor monitor_;
     UniqueSslCtx server_ssl_ctx_;
     std::chrono::steady_clock::time_point started_at_;
 
@@ -159,6 +165,7 @@ private:
         bool is_stream,
         bool want_sse,
         bool cloud_envelope,
+        const TrafficMonitor::RequestHandle& monitor_handle,
         StreamWriter& writer);
 
     void proxy_upstream_and_mutate_json(

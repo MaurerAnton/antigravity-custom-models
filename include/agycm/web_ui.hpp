@@ -103,6 +103,16 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
   .tab.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
   .hidden { display: none !important; }
   code { font-family: var(--editor-font-family, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
+  .badge.warn { color: var(--warn); border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.12); }
+  .monitor-section-title { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 12px 0 6px; }
+  .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .stat { background: var(--surface-2); border: 1px solid var(--border-c); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+  .stat-label { color: var(--muted); font-size: 11px; }
+  .stat-value { font-size: 16px; font-weight: 700; margin-top: 2px; overflow-wrap: anywhere; }
+  .stat-hint { color: var(--muted); font-size: 10px; margin-top: 2px; }
+  .monitor-info { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+  .monitor-info-item { background: var(--surface-2); border: 1px solid var(--border-c); border-radius: 8px; padding: 8px 10px; min-width: 0; overflow-wrap: anywhere; }
+  .reasoning-box { background: var(--surface-2); border: 1px solid var(--border-c); border-radius: 8px; padding: 10px; margin: 6px 0 0; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.45; }
 </style>
 </head>
 <body>
@@ -266,6 +276,31 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
     <div id="statusSummary" class="muted">Loading...</div>
     <div id="rpmSummary" class="muted" style="margin-top:8px"></div>
     <div id="failoverSummary" class="muted" style="margin-top:8px"></div>
+  </div>
+  <div class="card" id="monitorCard">
+    <h2>
+      Live Traffic &amp; Chat Monitor
+      <span id="monitorStatusBadge" class="badge">Loading...</span>
+    </h2>
+    <div class="row" style="margin-top:0">
+      <label style="flex:1; min-width:240px">
+        Chat scope (all chats vs selected chat)
+        <select id="monitorChatSelect" onchange="onMonitorChatChange()">
+          <option value="">Auto - latest active chat</option>
+        </select>
+      </label>
+    </div>
+    <div class="monitor-section-title">All chats</div>
+    <div class="stat-grid" id="monitorAllStats"></div>
+    <div class="monitor-section-title">Selected chat info (selected vs actually working model)</div>
+    <div id="monitorChatInfo" class="muted">No custom-model traffic yet.</div>
+    <div class="stat-grid" id="monitorChatStats" style="margin-top:8px"></div>
+    <div class="monitor-section-title">
+      Streamed reasoning
+      <span class="muted" style="text-transform:none; letter-spacing:0">(captured in memory only; never written to disk)</span>
+    </div>
+    <div id="monitorReasoningMeta" class="muted"></div>
+    <pre id="monitorReasoning" class="reasoning-box">No reasoning captured yet.</pre>
   </div>
   <div class="card">
     <h2>Recent Custom-Model Requests <button type="button" onclick="resetMetrics()">Reset Stats</button></h2>
@@ -961,10 +996,168 @@ async function discoverModels(pi) {
   }
 }
 
+
+let MONITOR_CHAT = '';
+let MONITOR_CHAT_OPTIONS_SIG = '';
+let MONITOR_REQ_SEQ = 0;
+
+function fmtRate(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return '0.0';
+  return n >= 100 ? n.toFixed(0) : n.toFixed(1);
+}
+
+function fmtMs(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  return n >= 1000 ? (n / 1000).toFixed(2) + ' s' : Math.round(n) + ' ms';
+}
+
+function fmtClock(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  try { return new Date(n).toLocaleTimeString(); } catch { return '-'; }
+}
+
+function statTile(label, value, hint) {
+  return `<div class="stat"><div class="stat-label">${esc(label)}</div><div class="stat-value">${esc(value)}</div>${hint ? `<div class="stat-hint">${esc(hint)}</div>` : ''}</div>`;
+}
+
+function renderMonitorStats(el, s, scope) {
+  if (!el) return;
+  if (!s) { el.innerHTML = ''; return; }
+  const all = scope === 'all';
+  el.innerHTML = [
+    statTile(all ? 'Current tok/s (all streams)' : 'Current tok/s (this chat)', fmtRate(s.tokensPerSec), 'Live aggregate output rate'),
+    statTile('Recent tok/s (60s)', fmtRate(s.recentTokensPerSec), 'Completed output / window'),
+    statTile(all ? 'Avg TTFT (all chats)' : 'Avg TTFT (this chat)', fmtMs(s.ttftAvgMs), 'Session average'),
+    statTile('Avg TTFT (60s)', fmtMs(s.ttftAvg60sMs), `${Number(s.ttftCount60s || 0)} samples`),
+    statTile(all ? 'Images/min sent (all chats)' : 'Images/min sent (this chat)', fmtRate(s.imagesPerMin), `${Number(s.imagesLast60s || 0)} in last 60s · ${Number(s.imagesTotal || 0)} total`),
+    statTile('Active requests', String(Number(s.active || 0)), `${fmtRate(s.requestsPerMin)} req/min`),
+    statTile('Requests (session)', String(Number(s.requestsTotal || 0)), `${Number(s.requestsOk || 0)} ok · ${Number(s.requestsFailed || 0)} failed`),
+    statTile('Output / reasoning tokens', `${formatTokens(s.outputTokens)} / ${formatTokens(s.reasoningTokens)}`, `Cache read ${formatTokens(s.cacheReadTokens)}`),
+  ].join('');
+}
+
+function renderMonitorInfo(chat) {
+  const el = document.getElementById('monitorChatInfo');
+  if (!el) return;
+  if (!chat) {
+    el.innerHTML = '<span class="muted">No custom-model traffic yet.</span>';
+    return;
+  }
+  const selected = chat.selectedModel || '-';
+  const workingRef = chat.workingTargetRef || '-';
+  const modelId = chat.workingModel || '-';
+  const modelName = chat.workingModelName || '';
+  const provider = chat.workingProvider || '-';
+  const providerName = chat.workingProviderName || '';
+  const mismatch = !!chat.workingModel && selected !== '-' && selected !== chat.workingModel && selected !== workingRef;
+  const activeRows = (chat.activeTargets || []).map(t => {
+    const label = `${t.requestedModel || '-'} -> ${t.targetRef || '-'} (${t.providerName || t.providerId || '-'}) · ${t.routeReason || '-'}`;
+    const extra = Number(t.estimatedTokens || 0) > 0 ? ` · ~${formatTokens(t.estimatedTokens)} tok` : '';
+    return `<div class="muted" style="margin-top:4px">Active: ${esc(label)} · ${Number(t.ageMs || 0)} ms${esc(extra)}</div>`;
+  }).join('');
+  el.innerHTML = `<div class="monitor-info">
+    <div class="monitor-info-item"><div class="stat-label">Chat scope</div><code>${esc(chat.id)}</code></div>
+    <div class="monitor-info-item"><div class="stat-label">Selected model (Antigravity picker)</div><code>${esc(selected)}</code></div>
+    <div class="monitor-info-item"><div class="stat-label">Working model now ${mismatch ? '<span class="badge warn">different from selected</span>' : ''}</div><strong>${esc(modelName || modelId)}</strong>${modelName && modelId !== '-' && modelName !== modelId ? ` <code>${esc(modelId)}</code>` : ''}<div class="muted">target: <code>${esc(workingRef)}</code></div></div>
+    <div class="monitor-info-item"><div class="stat-label">Working provider</div><strong>${esc(providerName || provider)}</strong>${providerName && provider !== '-' ? ` <code>${esc(provider)}</code>` : ''}</div>
+    <div class="monitor-info-item"><div class="stat-label">Route reason</div><code>${esc(chat.routeReason || '-')}</code></div>
+  </div>${activeRows}`;
+}
+
+function renderMonitorReasoning(chat) {
+  const pre = document.getElementById('monitorReasoning');
+  const meta = document.getElementById('monitorReasoningMeta');
+  if (!pre || !meta) return;
+  const text = (chat && chat.reasoningText) ? chat.reasoningText : '';
+  const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+  pre.textContent = text || 'No reasoning captured yet for this chat.';
+  if (text && atBottom) pre.scrollTop = pre.scrollHeight;
+  if (!chat) {
+    meta.textContent = '';
+    return;
+  }
+  const state = chat.reasoningActive
+    ? '<span class="badge accent">STREAMING</span>'
+    : (text ? '<span class="badge">buffered</span>' : '<span class="badge">idle</span>');
+  meta.innerHTML = `${state} <span class="muted">${esc(chat.id)} · ${Number(chat.reasoningBytes || 0)} bytes captured · updated ${esc(fmtClock(chat.reasoningUpdatedMs))}</span>`;
+}
+
+function renderMonitorChatOptions(data) {
+  const sel = document.getElementById('monitorChatSelect');
+  if (!sel) return;
+  const chats = data.chats || [];
+  const latest = chats.length ? chats[0].id : '';
+  const entries = [{
+    value: '',
+    label: 'Auto - latest active chat' + (latest ? ` (${latest})` : ''),
+  }];
+  for (const c of chats) {
+    const model = c.workingModel || c.workingTargetRef || 'not routed yet';
+    const provider = c.workingProvider ? ` @ ${c.workingProvider}` : '';
+    entries.push({
+      value: c.id,
+      label: `${c.id} · ${c.selectedModel || '?'} -> ${model}${provider}${c.active ? ' · active' : ''}`,
+    });
+  }
+  const sig = JSON.stringify(entries);
+  if (sig !== MONITOR_CHAT_OPTIONS_SIG) {
+    MONITOR_CHAT_OPTIONS_SIG = sig;
+    sel.innerHTML = entries.map(e => `<option value="${esc(e.value)}">${esc(e.label)}</option>`).join('');
+  }
+  if (MONITOR_CHAT && !chats.some(c => c.id === MONITOR_CHAT)) MONITOR_CHAT = '';
+  sel.value = MONITOR_CHAT;
+}
+
+function onMonitorChatChange() {
+  const sel = document.getElementById('monitorChatSelect');
+  MONITOR_CHAT = sel ? sel.value : '';
+  refreshMonitor().catch(() => {});
+}
+
+async function refreshMonitor() {
+  const badge = document.getElementById('monitorStatusBadge');
+  if (!badge) return;
+  const seq = ++MONITOR_REQ_SEQ;
+  const requestedChat = MONITOR_CHAT;
+  const q = requestedChat ? `?chat=${encodeURIComponent(requestedChat)}` : '';
+  let res;
+  try {
+    res = await apiJson('/monitor' + q);
+  } catch (err) {
+    if (seq === MONITOR_REQ_SEQ) {
+      badge.textContent = 'Monitor offline';
+      badge.className = 'badge danger';
+    }
+    return;
+  }
+  if (seq !== MONITOR_REQ_SEQ) return;
+  const { ok, data } = res || {};
+  if (!ok || !data || data.ok === false) {
+    badge.textContent = 'Monitor offline';
+    badge.className = 'badge danger';
+    return;
+  }
+  if (requestedChat && data.selectedChatId && data.selectedChatId !== requestedChat) MONITOR_CHAT = '';
+  renderMonitorChatOptions(data);
+  badge.textContent = `Live · ${fmtClock(data.generatedAtMs)}`;
+  badge.className = 'badge ok';
+  renderMonitorStats(document.getElementById('monitorAllStats'), data.all, 'all');
+  const chat = data.chat || null;
+  renderMonitorInfo(chat);
+  renderMonitorStats(document.getElementById('monitorChatStats'), chat, 'chat');
+  renderMonitorReasoning(chat);
+}
+
 async function resetMetrics() {
   try {
     await apiJson('/metrics/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    MONITOR_CHAT = '';
+    MONITOR_CHAT_OPTIONS_SIG = '';
     await refreshOverview();
+    await refreshMonitor();
   } catch (err) {
     toast('Reset failed: ' + (err?.message || err));
   }
@@ -1053,6 +1246,7 @@ async function refreshAll() {
     renderProviders();
     renderSubagents();
     await refreshOverview();
+    await refreshMonitor();
     clearError();
   } catch (err) {
     const b = document.getElementById('healthBadge');
@@ -1079,6 +1273,9 @@ setInterval(() => {
     else refreshOverview().catch(() => {});
   }
 }, 10000);
+setInterval(() => {
+  if (!document.hidden && CFG_LOADED) refreshMonitor().catch(() => {});
+}, 2000);
 </script>
 </body>
 </html>

@@ -33,6 +33,10 @@ public:
 
     explicit SubagentBridge(std::chrono::seconds ttl = std::chrono::hours(2), std::size_t max_entries = 4096);
 
+    // Extracts the stable per-chat scope used for routing bindings, cache keys,
+    // and in-memory traffic monitoring (cascade_id > sessionId > conversationId).
+    [[nodiscard]] static std::string extract_conversation_scope(const JsonValue& gemini_req);
+
     void clear();
 
     // Prepares an incoming GeminiRequest (unwrapped from CloudCode or direct Gemini wire):

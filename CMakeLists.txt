@@ -26,6 +26,7 @@ add_library(agycm_core STATIC
     src/signals.cpp
     src/subagent_bridge.cpp
     src/router.cpp
+    src/monitor.cpp
     src/translator_openai.cpp
     src/translator_anthropic.cpp
     src/cloudcode.cpp
@@ -76,6 +77,7 @@ if(BUILD_TESTING)
     agycm_add_test(test_json tests/test_json.cpp)
     agycm_add_test(test_signals tests/test_signals.cpp)
     agycm_add_test(test_router tests/test_router.cpp)
+    agycm_add_test(test_monitor tests/test_monitor.cpp)
     agycm_add_test(test_translator tests/test_translator.cpp)
     agycm_add_test(test_cloudcode tests/test_cloudcode.cpp)
     agycm_add_test(test_integration tests/test_integration.cpp)
