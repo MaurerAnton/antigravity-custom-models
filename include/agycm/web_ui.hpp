@@ -104,15 +104,18 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
   .hidden { display: none !important; }
   code { font-family: var(--editor-font-family, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
   .badge.warn { color: var(--warn); border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.12); }
-  .monitor-section-title { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 12px 0 6px; }
+  .monitor-section-title { font-size: 12px; font-weight: 700; color: var(--muted, #939db4); text-transform: uppercase; letter-spacing: .04em; margin: 12px 0 6px; }
   .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
-  .stat { background: var(--surface-2); border: 1px solid var(--border-c); border-radius: 8px; padding: 8px 10px; min-width: 0; }
-  .stat-label { color: var(--muted); font-size: 11px; }
-  .stat-value { font-size: 16px; font-weight: 700; margin-top: 2px; overflow-wrap: anywhere; }
-  .stat-hint { color: var(--muted); font-size: 10px; margin-top: 2px; }
+  .stat { background: var(--surface-2, #111827); border: 1px solid var(--border-c, #2a3550); border-radius: 8px; padding: 8px 10px; min-width: 0; color: var(--text-color, #e6edf7); }
+  .stat-label { color: var(--muted, #939db4); font-size: 11px; }
+  .stat-value { font-size: 16px; font-weight: 700; margin-top: 2px; overflow-wrap: anywhere; color: var(--text-color, #e6edf7); }
+  .stat-hint { color: var(--muted, #939db4); font-size: 10px; margin-top: 2px; }
   .monitor-info { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
-  .monitor-info-item { background: var(--surface-2); border: 1px solid var(--border-c); border-radius: 8px; padding: 8px 10px; min-width: 0; overflow-wrap: anywhere; }
-  .reasoning-box { background: var(--surface-2); border: 1px solid var(--border-c); border-radius: 8px; padding: 10px; margin: 6px 0 0; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.45; }
+  .monitor-info-item { background: var(--surface-2, #111827); border: 1px solid var(--border-c, #2a3550); border-radius: 8px; padding: 8px 10px; min-width: 0; overflow-wrap: anywhere; color: var(--text-color, #e6edf7); }
+  .reasoning-box { background: var(--surface-2, #111827); border: 1px solid var(--border-c, #2a3550); border-radius: 8px; padding: 10px; margin: 6px 0 0; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.45; color: var(--text-color, #e6edf7); }
+  #monitorCard, #monitorCard .muted, #monitorCard select, #monitorCard option, #monitorCard pre { color: var(--text-color, #e6edf7); }
+  #monitorCard .muted, #monitorCard .stat-label, #monitorCard .stat-hint, #monitorCard .monitor-section-title { color: var(--muted, #939db4); }
+  #monitorCard select, #monitorCard option { background: var(--input-bg, #0f1523); }
 </style>
 </head>
 <body>
