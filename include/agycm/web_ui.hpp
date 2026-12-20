@@ -295,6 +295,21 @@ inline constexpr std::string_view kWebUiHtml = R"HTML(<!DOCTYPE html>
     </div>
     <div class="monitor-section-title">All chats</div>
     <div class="stat-grid" id="monitorAllStats"></div>
+    <div class="monitor-section-title">Spend rates (EUR, estimated)</div>
+    <div class="muted" style="margin-bottom:6px">Rates are estimated from observed usage and your local price inputs (stored in this browser only). No pricing is guessed.</div>
+    <div class="row" style="margin-top:0">
+      <label>EUR / 1M input tokens <input id="priceInPerM" type="number" min="0" step="0.000001" value="0" oninput="onSpendPriceChange()"></label>
+      <label>EUR / 1M output tokens <input id="priceOutPerM" type="number" min="0" step="0.000001" value="0" oninput="onSpendPriceChange()"></label>
+      <label>EUR / 1M reasoning tokens <input id="priceReasonPerM" type="number" min="0" step="0.000001" value="0" oninput="onSpendPriceChange()"></label>
+      <label>EUR / 1M cache-read tokens <input id="priceCachePerM" type="number" min="0" step="0.000001" value="0" oninput="onSpendPriceChange()"></label>
+      <label>EUR / image <input id="priceImage" type="number" min="0" step="0.000001" value="0" oninput="onSpendPriceChange()"></label>
+      <label>USD→EUR FX rate <input id="priceFxUsdEur" type="number" min="0" step="0.000001" value="1" oninput="onSpendPriceChange()"></label>
+      <label>VAT % <input id="priceVatPct" type="number" min="0" step="0.01" value="0" oninput="onSpendPriceChange()"></label>
+    </div>
+    <div id="monitorSpendSource" class="muted" style="margin:4px 0 6px">Auto-price: waiting for Koi model...</div>
+    <div class="stat-grid" id="monitorSpendStats"></div>
+    <div class="monitor-section-title">Peak output tok/s (recent 60s rate, sampled)</div>
+    <div class="stat-grid" id="monitorPeakStats"></div>
     <div class="monitor-section-title">Selected chat info (selected vs actually working model)</div>
     <div id="monitorChatInfo" class="muted">No custom-model traffic yet.</div>
     <div class="stat-grid" id="monitorChatStats" style="margin-top:8px"></div>
@@ -1003,6 +1018,213 @@ async function discoverModels(pi) {
 let MONITOR_CHAT = '';
 let MONITOR_CHAT_OPTIONS_SIG = '';
 let MONITOR_REQ_SEQ = 0;
+let latestMonitorData = null;
+
+const SPEND_PRICE_KEY = 'agycm.monitor.spendPrices.v1';
+function loadSpendPrices() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SPEND_PRICE_KEY) || '{}');
+    return {
+      inPerM: Math.max(0, Number(raw.inPerM || 0)),
+      outPerM: Math.max(0, Number(raw.outPerM || 0)),
+      reasonPerM: Math.max(0, Number(raw.reasonPerM || 0)),
+      cachePerM: Math.max(0, Number(raw.cachePerM || 0)),
+      image: Math.max(0, Number(raw.image || 0)),
+      fxUsdEur: Math.max(0, Number(raw.fxUsdEur || 0)) || 0.935605,
+      vatPct: Math.max(0, Number(raw.vatPct || 0)),
+      fxManual: !!raw.fxManual,
+    };
+  } catch { return { inPerM: 0, outPerM: 0, reasonPerM: 0, cachePerM: 0, image: 0, fxUsdEur: 0.935605, vatPct: 0, fxManual: false }; }
+}
+function saveSpendPrices(p) { try { localStorage.setItem(SPEND_PRICE_KEY, JSON.stringify(p)); } catch {} }
+function applySpendPricesToInputs() {
+  const p = loadSpendPrices();
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
+  set('priceInPerM', p.inPerM); set('priceOutPerM', p.outPerM); set('priceReasonPerM', p.reasonPerM);
+  set('priceCachePerM', p.cachePerM); set('priceImage', p.image); set('priceFxUsdEur', p.fxUsdEur);
+  set('priceVatPct', p.vatPct);
+}
+function readSpendPricesFromInputs() {
+  const num = (id) => { const el = document.getElementById(id); const v = Number(el && el.value); return Number.isFinite(v) && v >= 0 ? v : 0; };
+  const prev = loadSpendPrices();
+  const fx = num('priceFxUsdEur') || 0.935605;
+  return { inPerM: num('priceInPerM'), outPerM: num('priceOutPerM'), reasonPerM: num('priceReasonPerM'), cachePerM: num('priceCachePerM'), image: num('priceImage'), fxUsdEur: fx, vatPct: num('priceVatPct'), fxManual: prev.fxManual || fx !== prev.fxUsdEur };
+}
+let lastKoiPricingModel = '';
+let lastKoiPricingAt = 0;
+async function refreshFxRateAuto() {
+  const p = loadSpendPrices();
+  if (p.fxManual) return;
+  try {
+    const r = await fetch('https://open.er-api.com/v6/latest/USD', { headers: { 'Accept': 'application/json' } });
+    if (!r.ok) return;
+    const j = await r.json();
+    const eur = Number((j && j.rates && j.rates.EUR) || 0);
+    if (!eur || !Number.isFinite(eur)) return;
+    const cur = loadSpendPrices();
+    if (cur.fxManual) return;
+    cur.fxUsdEur = eur;
+    saveSpendPrices(cur);
+    applySpendPricesToInputs();
+    const src = document.getElementById('monitorSpendSource');
+    if (src && /waiting/i.test(String(src.textContent||''))) src.textContent = `FX auto: 1 USD = ${eur} EUR (open.er-api.com)`;
+    if (latestMonitorData) renderMonitorSpend(latestMonitorData);
+  } catch {}
+}
+async function maybeAutoPriceFromKoi(data) {
+  try {
+    const chat = data && data.chat;
+    const provider = String((chat && (chat.workingProvider || chat.workingProviderName)) || '').toLowerCase();
+    const modelId = String((chat && (chat.workingModel || chat.workingTargetRef)) || '');
+    if (!provider.includes('koi') && !modelId.toLowerCase().includes('deepseek/')) return;
+    const now = Date.now();
+    if (modelId === lastKoiPricingModel && (now - lastKoiPricingAt) < 300000) return;
+    lastKoiPricingModel = modelId;
+    lastKoiPricingAt = now;
+    const q = modelId ? ('?model=' + encodeURIComponent(modelId)) : '';
+    const r = await fetch('./api/koi-pricing' + q, { headers: { 'Accept': 'application/json' } });
+    if (!r.ok) return;
+    const j = await r.json();
+    const p = j && j.pricing;
+    if (!p) return;
+    // Koi returns USD per 1M tokens. Show as EUR fields by applying FX input.
+    const fxEl = document.getElementById('priceFxUsdEur');
+    const fx = Math.max(0, Number(fxEl && fxEl.value)) || 1.0;
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = String((Number(v||0) * fx).toFixed(6)); };
+    set('priceInPerM', p.input_usd);
+    set('priceOutPerM', p.output_usd);
+    // reasoning not priced separately; cached input maps to cache-read
+    set('priceCachePerM', p.cached_input_usd);
+    // keep image/reasoning manual unless known
+    const src = document.getElementById('monitorSpendSource');
+    if (src) src.textContent = `Auto-priced from Koi (${j.matchedModel || modelId || 'model'}) USD/1M: in=${p.input_usd} out=${p.output_usd} cached=${p.cached_input_usd} · FX USD→EUR=${fx}`;
+    saveSpendPrices(readSpendPricesFromInputs());
+    if (latestMonitorData) renderMonitorSpend(latestMonitorData);
+  } catch {}
+}
+function onSpendPriceChange() { saveSpendPrices(readSpendPricesFromInputs()); if (latestMonitorData) renderMonitorSpend(latestMonitorData); }
+function fmtEur(v) {
+  if (v === null || v === undefined || !Number.isFinite(v)) return 'N/A';
+  const a = Math.abs(v);
+  if (a === 0) return '€0.00';
+  if (a < 0.0001) return '€' + v.toExponential(2);
+  if (a < 0.01) return '€' + v.toFixed(6);
+  if (a < 1) return '€' + v.toFixed(4);
+  if (a < 1000) return '€' + v.toFixed(2);
+  return '€' + v.toLocaleString(undefined, {maximumFractionDigits: 0});
+}
+function renderMonitorPeaks(data) {
+  const el = document.getElementById('monitorPeakStats');
+  if (!el) return;
+  const s = (data && data.all) || {};
+  const rows = [
+    ['Peak 1m', s.peakRecentTokensPerSec1m],
+    ['Peak 5m', s.peakRecentTokensPerSec5m],
+    ['Peak 15m', s.peakRecentTokensPerSec15m],
+    ['Peak 1h', s.peakRecentTokensPerSec1h],
+    ['Peak 8h', s.peakRecentTokensPerSec8h],
+    ['Peak 24h', s.peakRecentTokensPerSec24h],
+    ['Peak 7d', s.peakRecentTokensPerSec7d],
+    ['Peak 30d', s.peakRecentTokensPerSec30d],
+    ['Peak all-time', s.peakRecentTokensPerSecAllTime],
+  ];
+  el.innerHTML = rows.map(([label, v]) => statTile(label, fmtRate(v), 'Max recent 60s output tok/s observed')).join('');
+}
+
+function renderMonitorSpend(data) {
+  const el = document.getElementById('monitorSpendStats');
+  if (!el) return;
+  const p = readSpendPricesFromInputs();
+  const s = (data && data.all) || {};
+  const uptime = Math.max(1, Number(data && data.uptimeSec || 0));
+  const inTok = Number(s.inputTokens || 0);
+  const outTok = Number(s.outputTokens || 0);
+  const reasonTok = Number(s.reasoningTokens || 0);
+  const cacheTok = Number(s.cacheReadTokens || 0);
+  const images = Number(s.imagesTotal || 0);
+  const priced = (p.inPerM + p.outPerM + p.reasonPerM + p.cachePerM + p.image) > 0;
+  const totalNet = (inTok/1e6)*p.inPerM + (outTok/1e6)*p.outPerM + (reasonTok/1e6)*p.reasonPerM + (cacheTok/1e6)*p.cachePerM + images*p.image;
+  const vatRate = Math.max(0, Number(p.vatPct || 0)) / 100;
+  const perSecNet = priced ? (totalNet / uptime) : null;
+  const windows = [
+    ['EUR / second', 1],
+    ['EUR / minute', 60],
+    ['EUR / hour', 3600],
+    ['EUR / 8 hours', 8*3600],
+    ['EUR / 24 hours', 24*3600],
+    ['EUR / week', 7*24*3600],
+    ['EUR / month (30d)', 30*24*3600],
+    ['EUR / 3 months', 90*24*3600],
+    ['EUR / half year', 182*24*3600],
+    ['EUR / year', 365*24*3600],
+    ['EUR / 6 years', 6*365*24*3600],
+    ['EUR / 18 years', 18*365*24*3600],
+    ['EUR / 100 years', 100*365*24*3600],
+  ];
+  const fmtWindow = (secs) => {
+    if (!priced) return { gross: 'N/A', hint: 'Set a price above to compute rates.' };
+    const net = perSecNet * secs;
+    const vat = net * vatRate;
+    const gross = net + vat;
+    return { gross: fmtEur(gross), hint: `net ${fmtEur(net)} + VAT ${fmtEur(vat)} (${(vatRate*100).toFixed(2)}%)` };
+  };
+  el.innerHTML = windows.map(([label, secs]) => { const w = fmtWindow(secs); return statTile(label, w.gross, w.hint); }).join('')
+    + statTile('Total so far (net)', priced ? fmtEur(totalNet) : 'N/A', `in=${inTok} out=${outTok} reason=${reasonTok} cache=${cacheTok} images=${images}`)
+    + statTile('Total so far (VAT)', priced ? fmtEur(totalNet * vatRate) : 'N/A', `VAT ${(vatRate*100).toFixed(2)}%`)
+    + statTile('Total so far (gross)', priced ? fmtEur(totalNet * (1 + vatRate)) : 'N/A', 'net + VAT');
+}
+
+function renderMonitorPeaks(data) {
+  const el = document.getElementById('monitorPeakStats');
+  if (!el) return;
+  const s = (data && data.all) || {};
+  const rows = [
+    ['Peak 1m', s.peakRecentTokensPerSec1m],
+    ['Peak 5m', s.peakRecentTokensPerSec5m],
+    ['Peak 15m', s.peakRecentTokensPerSec15m],
+    ['Peak 1h', s.peakRecentTokensPerSec1h],
+    ['Peak 8h', s.peakRecentTokensPerSec8h],
+    ['Peak 24h', s.peakRecentTokensPerSec24h],
+    ['Peak 7d', s.peakRecentTokensPerSec7d],
+    ['Peak 30d', s.peakRecentTokensPerSec30d],
+    ['Peak all-time', s.peakRecentTokensPerSecAllTime],
+  ];
+  el.innerHTML = rows.map(([label, v]) => statTile(label, fmtRate(v), 'Max recent 60s output tok/s observed')).join('');
+}
+
+function renderMonitorSpend(data) {
+  const el = document.getElementById('monitorSpendStats');
+  if (!el) return;
+  const p = readSpendPricesFromInputs();
+  const s = (data && data.all) || {};
+  const uptime = Math.max(1, Number(data && data.uptimeSec || 0));
+  const inTok = Number(s.inputTokens || 0);
+  const outTok = Number(s.outputTokens || 0);
+  const reasonTok = Number(s.reasoningTokens || 0);
+  const cacheTok = Number(s.cacheReadTokens || 0);
+  const images = Number(s.imagesTotal || 0);
+  const priced = (p.inPerM + p.outPerM + p.reasonPerM + p.cachePerM + p.image) > 0;
+  const totalEur = (inTok/1e6)*p.inPerM + (outTok/1e6)*p.outPerM + (reasonTok/1e6)*p.reasonPerM + (cacheTok/1e6)*p.cachePerM + images*p.image;
+  const perSec = priced ? (totalEur / uptime) : null;
+  const windows = [
+    ['EUR / second', 1],
+    ['EUR / minute', 60],
+    ['EUR / hour', 3600],
+    ['EUR / 8 hours', 8*3600],
+    ['EUR / 24 hours', 24*3600],
+    ['EUR / week', 7*24*3600],
+    ['EUR / month (30d)', 30*24*3600],
+    ['EUR / 3 months', 90*24*3600],
+    ['EUR / half year', 182*24*3600],
+    ['EUR / year', 365*24*3600],
+    ['EUR / 6 years', 6*365*24*3600],
+    ['EUR / 18 years', 18*365*24*3600],
+    ['EUR / 100 years', 100*365*24*3600],
+  ];
+  const note = priced ? `Avg since gateway start (${Math.round(uptime)}s). Extrapolated.` : 'Set a price above to compute rates.';
+  el.innerHTML = windows.map(([label, secs]) => statTile(label, priced ? fmtEur(perSec * secs) : 'N/A', note)).join('')
+    + statTile('Total so far (priced)', priced ? fmtEur(totalEur) : 'N/A', `in=${inTok} out=${outTok} reason=${reasonTok} cache=${cacheTok} images=${images}`);
+}
 
 function fmtRate(v) {
   const n = Number(v);
@@ -1144,10 +1366,14 @@ async function refreshMonitor() {
     return;
   }
   if (requestedChat && data.selectedChatId && data.selectedChatId !== requestedChat) MONITOR_CHAT = '';
+  latestMonitorData = data;
   renderMonitorChatOptions(data);
   badge.textContent = `Live · ${fmtClock(data.generatedAtMs)}`;
   badge.className = 'badge ok';
   renderMonitorStats(document.getElementById('monitorAllStats'), data.all, 'all');
+  renderMonitorSpend(data);
+  renderMonitorPeaks(data);
+  maybeAutoPriceFromKoi(data);
   const chat = data.chat || null;
   renderMonitorInfo(chat);
   renderMonitorStats(document.getElementById('monitorChatStats'), chat, 'chat');
@@ -1263,6 +1489,8 @@ async function refreshAll() {
 
 renderProviders();
 renderSubagents();
+applySpendPricesToInputs();
+refreshFxRateAuto();
 refreshAll();
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !DIRTY) refreshAll();

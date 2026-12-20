@@ -57,6 +57,11 @@ struct TrafficMonitor::Impl {
         Clock::time_point at;
         double value = 0.0;
     };
+    struct RatePeakSample {
+        Clock::time_point at;
+        double recent_tps = 0.0;
+        double live_tps = 0.0;
+    };
 
     struct ImageEvent {
         Clock::time_point at;
@@ -138,6 +143,10 @@ struct TrafficMonitor::Impl {
     std::map<std::string, ChatState, std::less<>> chats;
     std::map<std::uint64_t, ActiveRequest> active;
 
+    std::deque<RatePeakSample> rate_peak_samples; // 60s sampling, bounded to 31 days
+    Clock::time_point last_rate_peak_sample = {};
+    double peak_recent_tps_all_time = 0.0;
+
     static void prune_stats(Stats& s, Clock::time_point now, std::size_t max_completions) {
         const auto cutoff = now - std::chrono::seconds(60);
         while (!s.ttft_samples.empty() &&
@@ -214,6 +223,31 @@ struct TrafficMonitor::Impl {
             if (req.handle.chat_id == only_chat) ++count;
         }
         return count;
+    }
+
+    void note_rate_peak_sample_locked(Clock::time_point now, double recent_tps) {
+        if (recent_tps > peak_recent_tps_all_time) peak_recent_tps_all_time = recent_tps;
+        if (last_rate_peak_sample.time_since_epoch().count() != 0 &&
+            now - last_rate_peak_sample < std::chrono::seconds(60)) {
+            // update last sample if this is higher
+            if (!rate_peak_samples.empty() && recent_tps > rate_peak_samples.back().recent_tps) {
+                rate_peak_samples.back().recent_tps = recent_tps;
+            }
+            return;
+        }
+        last_rate_peak_sample = now;
+        rate_peak_samples.push_back(RatePeakSample{now, recent_tps});
+        const auto cutoff = now - std::chrono::days(31);
+        while (!rate_peak_samples.empty() && rate_peak_samples.front().at < cutoff) rate_peak_samples.pop_front();
+    }
+
+    double peak_recent_tps_window_locked(Clock::time_point now, std::chrono::seconds window) const {
+        const auto cutoff = now - window;
+        double peak = 0.0;
+        for (const auto& s : rate_peak_samples) {
+            if (s.at >= cutoff && s.recent_tps > peak) peak = s.recent_tps;
+        }
+        return peak;
     }
 
     JsonValue stats_json_locked(
@@ -603,17 +637,35 @@ JsonValue TrafficMonitor::snapshot(std::string_view selected_chat) {
     if (selected) selected_json = impl_->chat_json_locked(*selected, now, window_s, true);
     JsonValue selected_id = selected ? JsonValue(selected->id) : JsonValue("");
 
+    const double all_live = impl_->live_tokens_locked({}, now);
+    // Use recent (60s) output rate as the sampled peak metric; it's stable and comparable.
+    const double all_recent_tps = window_s > 0.0
+        ? static_cast<double>([&]() {
+              std::uint64_t out60 = 0;
+              for (const auto& c : impl_->global.completions) out60 += static_cast<std::uint64_t>(std::max(0, c.output_tokens));
+              return out60;
+          }()) / window_s
+        : 0.0;
+    impl_->note_rate_peak_sample_locked(now, all_recent_tps);
+
+    JsonValue all = impl_->stats_json_locked(impl_->global, now, window_s, impl_->active_count_locked({}), all_live);
+    all.set("peakRecentTokensPerSec1m", round2(impl_->peak_recent_tps_window_locked(now, std::chrono::seconds(60))));
+    all.set("peakRecentTokensPerSec5m", round2(impl_->peak_recent_tps_window_locked(now, std::chrono::seconds(5 * 60))));
+    all.set("peakRecentTokensPerSec15m", round2(impl_->peak_recent_tps_window_locked(now, std::chrono::seconds(15 * 60))));
+    all.set("peakRecentTokensPerSec1h", round2(impl_->peak_recent_tps_window_locked(now, std::chrono::seconds(60 * 60))));
+    all.set("peakRecentTokensPerSec8h", round2(impl_->peak_recent_tps_window_locked(now, std::chrono::seconds(8 * 60 * 60))));
+    all.set("peakRecentTokensPerSec24h", round2(impl_->peak_recent_tps_window_locked(now, std::chrono::seconds(24 * 60 * 60))));
+    all.set("peakRecentTokensPerSec7d", round2(impl_->peak_recent_tps_window_locked(now, std::chrono::seconds(7 * 24 * 60 * 60))));
+    all.set("peakRecentTokensPerSec30d", round2(impl_->peak_recent_tps_window_locked(now, std::chrono::seconds(30 * 24 * 60 * 60))));
+    all.set("peakRecentTokensPerSecAllTime", round2(impl_->peak_recent_tps_all_time));
+    all.set("peakLiveTokensPerSecNow", round2(all_live));
+
     return JsonValue::object({
         {"ok", true},
         {"generatedAtMs", wall_now_ms()},
         {"uptimeSec", round2(elapsed_s)},
         {"selectedChatId", std::move(selected_id)},
-        {"all", impl_->stats_json_locked(
-                    impl_->global,
-                    now,
-                    window_s,
-                    impl_->active_count_locked({}),
-                    impl_->live_tokens_locked({}, now))},
+        {"all", std::move(all)},
         {"chat", std::move(selected_json)},
         {"chats", std::move(chat_list)},
         {"chatCount", static_cast<std::int64_t>(ordered.size())},

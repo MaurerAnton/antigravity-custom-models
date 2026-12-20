@@ -394,6 +394,19 @@ register('/monitor', (data) => {
   const chat = data && typeof data.chat === 'string' ? data.chat : '';
   return proxyGateway('/api/v1/monitor' + (chat ? '?chat=' + encodeURIComponent(chat) : ''), {}, 5000);
 }, 'GET');
+register('/koi-pricing', async (data) => {
+  const modelId = data && typeof data.model === 'string' ? data.model : '';
+  try {
+    const res = await fetch('http://127.0.0.1:24193/koi/v1/models', { headers: { 'Accept': 'application/json' } });
+    const body = await res.json().catch(() => ({}));
+    const list = Array.isArray(body?.data) ? body.data : (Array.isArray(body) ? body : []);
+    const m = list.find(x => x && (x.id === modelId || (modelId && String(x.id||'').endsWith(modelId)) || (modelId && modelId.endsWith(String(x.id||''))))) || (modelId ? null : list[0]);
+    const p = m?.koi?.pricing || null;
+    return { ok: true, model: modelId, matchedModel: m?.id || null, pricing: p, currency: 'USD', source: 'koi-local' };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}, 'GET');
 register('/presets', () => proxyGateway('/api/v1/presets'), 'GET');
 register('/config', () => proxyGateway('/api/v1/config'), 'GET');
 register('/config', (data) => proxyGateway('/api/v1/config?sync=1', { method: 'PUT', body: JSON.stringify(data || {}) }), 'PUT');
