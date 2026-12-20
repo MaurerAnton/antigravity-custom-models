@@ -390,6 +390,10 @@ function register(route, handler, method = 'GET') {
 }
 
 register('/overview', () => proxyGateway('/api/v1/overview'), 'GET');
+register('/monitor', (data) => {
+  const chat = data && typeof data.chat === 'string' ? data.chat : '';
+  return proxyGateway('/api/v1/monitor' + (chat ? '?chat=' + encodeURIComponent(chat) : ''), {}, 5000);
+}, 'GET');
 register('/presets', () => proxyGateway('/api/v1/presets'), 'GET');
 register('/config', () => proxyGateway('/api/v1/config'), 'GET');
 register('/config', (data) => proxyGateway('/api/v1/config?sync=1', { method: 'PUT', body: JSON.stringify(data || {}) }), 'PUT');
