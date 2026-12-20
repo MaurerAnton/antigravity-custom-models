@@ -89,6 +89,7 @@ struct TrafficMonitor::Impl {
         std::uint64_t images_total = 0;
         double ttft_sum_ms = 0.0;
         std::uint64_t ttft_count = 0;
+        double ttft_max_ms = 0.0;
         double latency_sum_ms = 0.0;
         std::uint64_t latency_count = 0;
         double decode_ms_sum = 0.0;
@@ -257,7 +258,11 @@ struct TrafficMonitor::Impl {
         int active_count,
         double live_tokens_per_sec) {
         double ttft60_sum = 0.0;
-        for (const auto& sample : s.ttft_samples) ttft60_sum += sample.value;
+        double ttft60_max = 0.0;
+        for (const auto& sample : s.ttft_samples) {
+            ttft60_sum += sample.value;
+            if (sample.value > ttft60_max) ttft60_max = sample.value;
+        }
         const double ttft60 = s.ttft_samples.empty()
                                   ? 0.0
                                   : ttft60_sum / static_cast<double>(s.ttft_samples.size());
@@ -298,6 +303,8 @@ struct TrafficMonitor::Impl {
             {"requestsPerMin", round2(static_cast<double>(req60) * 60.0 / window_s)},
             {"ttftAvgMs", round2(ttft_avg)},
             {"ttftAvg60sMs", round2(ttft60)},
+            {"ttftMaxMs", round2(s.ttft_max_ms)},
+            {"ttftMax60sMs", round2(ttft60_max)},
             {"ttftCount", static_cast<std::int64_t>(s.ttft_count)},
             {"ttftCount60s", static_cast<std::int64_t>(s.ttft_samples.size())},
             {"tokensPerSec", round2(live_tokens_per_sec)},
@@ -484,6 +491,7 @@ void TrafficMonitor::observe_gemini_chunk(const RequestHandle& handle, const Jso
         for (Impl::Stats* stats : {&impl_->global, &chat.stats}) {
             stats->ttft_sum_ms += ttft_ms;
             ++stats->ttft_count;
+            if (ttft_ms > stats->ttft_max_ms) stats->ttft_max_ms = ttft_ms;
             stats->ttft_samples.push_back(Impl::TimedDouble{now, ttft_ms});
             if (stats->ttft_samples.size() > kMaxSamples) stats->ttft_samples.pop_front();
         }

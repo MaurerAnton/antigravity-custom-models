@@ -1257,6 +1257,8 @@ function renderMonitorStats(el, s, scope) {
     statTile('Recent tok/s (60s)', fmtRate(s.recentTokensPerSec), 'Completed output / window'),
     statTile(all ? 'Avg TTFT (all chats)' : 'Avg TTFT (this chat)', fmtMs(s.ttftAvgMs), 'Session average'),
     statTile('Avg TTFT (60s)', fmtMs(s.ttftAvg60sMs), `${Number(s.ttftCount60s || 0)} samples`),
+    statTile('Max TTFT (60s)', fmtMs(s.ttftMax60sMs), 'Largest TTFT in last 60s'),
+    statTile('Max TTFT (all-time)', fmtMs(s.ttftMaxMs), 'Largest TTFT since gateway start'),
     statTile(all ? 'Images/min sent (all chats)' : 'Images/min sent (this chat)', fmtRate(s.imagesPerMin), `${Number(s.imagesLast60s || 0)} in last 60s · ${Number(s.imagesTotal || 0)} total`),
     statTile('Active requests', String(Number(s.active || 0)), `${fmtRate(s.requestsPerMin)} req/min`),
     statTile('Requests (session)', String(Number(s.requestsTotal || 0)), `${Number(s.requestsOk || 0)} ok · ${Number(s.requestsFailed || 0)} failed`),
